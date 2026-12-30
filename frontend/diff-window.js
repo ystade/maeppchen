@@ -3,6 +3,7 @@ const OVERSCAN = 900;
 export function windowDiff(scroll) {
   const entries = new WeakMap();
   const observer = new IntersectionObserver(changes => {
+    if (!scroll.clientHeight) return;
     for (const { target, isIntersecting } of changes) {
       if (!target.isConnected) continue;
       if (isIntersecting) mount(target);
@@ -11,13 +12,19 @@ export function windowDiff(scroll) {
   }, { root: scroll, rootMargin: `${OVERSCAN}px 0px` });
 
   function mount(group) {
-    if (group && !group.hasChildNodes()) entries.get(group)?.render();
+    if (!group || group.hasChildNodes()) return;
+    const before = group.getBoundingClientRect();
+    entries.get(group)?.render();
+    if (before.bottom <= scroll.getBoundingClientRect().top) {
+      scroll.scrollTop += group.getBoundingClientRect().height - before.height;
+    }
   }
 
   function unmount(group) {
-    if (!group.hasChildNodes() || group.contains(document.activeElement) || group.dataset.dragOrigin || group.dataset.threadOpen) return;
+    if (!group.hasChildNodes() || group.contains(document.activeElement) || group.dataset.dragOrigin) return;
     const selection = document.getSelection();
     if (!selection?.isCollapsed && selection?.containsNode(group, true)) return;
+    group.style.setProperty('--diff-placeholder-height', `${group.getBoundingClientRect().height}px`);
     group.replaceChildren();
   }
 
@@ -41,11 +48,6 @@ export function windowDiff(scroll) {
     },
     mountFirst(file) {
       mount(file?.querySelector('.diff-row-group'));
-    },
-    release(group) {
-      const rect = group.getBoundingClientRect();
-      const viewport = scroll.getBoundingClientRect();
-      if (rect.bottom < viewport.top - OVERSCAN || rect.top > viewport.bottom + OVERSCAN) unmount(group);
     },
     disconnect() {
       observer.disconnect();

@@ -72,6 +72,10 @@ pub struct Snapshot {
     pub author: String,
     pub base: String,
     pub head: String,
+    #[serde(default)]
+    pub base_branch: Option<String>,
+    #[serde(default)]
+    pub head_branch: Option<String>,
     pub files: Vec<File>,
     pub outline: Vec<String>,
 }
@@ -162,6 +166,8 @@ impl Draft {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ReviewComment {
     pub id: u64,
+    #[serde(default)]
+    pub pull_request_review_id: Option<u64>,
     pub in_reply_to_id: Option<u64>,
     pub path: String,
     pub line: Option<u32>,
@@ -177,6 +183,36 @@ pub struct ReviewComment {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct CommentUser {
     pub login: String,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct GeneralComment {
+    pub id: u64,
+    pub body: String,
+    pub user: Option<CommentUser>,
+    pub created_at: String,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct ReviewSummary {
+    pub id: u64,
+    pub body: Option<String>,
+    pub user: Option<CommentUser>,
+    pub state: String,
+    pub submitted_at: Option<String>,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+pub struct PullConversation {
+    pub comments: Vec<GeneralComment>,
+    pub reviews: Vec<ReviewSummary>,
+    pub complete: bool,
+}
+
+#[derive(Default, Serialize)]
+pub struct ConversationState {
+    pub feed: PullConversation,
+    pub draft: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -445,6 +481,8 @@ mod tests {
             author: String::new(),
             base: "base".into(),
             head: "head".into(),
+            base_branch: None,
+            head_branch: None,
             outline: vec![],
             files: vec![File {
                 blob: None,

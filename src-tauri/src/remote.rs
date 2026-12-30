@@ -109,6 +109,8 @@ pub struct GitHub<'a> {
 #[derive(Deserialize)]
 pub struct Commit {
     pub sha: String,
+    #[serde(rename = "ref")]
+    pub branch: Option<String>,
     repo: Option<CommitRepo>,
 }
 
@@ -432,6 +434,59 @@ impl<'a> GitHub<'a> {
         Err("This PR exceeds Mäppchen's limit of 10,000 review comments.".into())
     }
 
+    fn general_comments_endpoint(&self, pull: &Pull) -> String {
+        format!(
+            "{}/repos/{}/{}/issues/{}/comments",
+            self.api_root, pull.owner, pull.repo, pull.number
+        )
+    }
+
+    async fn conversation_pages<T: DeserializeOwned>(&self, endpoint: &str) -> Result<Vec<T>> {
+        let mut entries = Vec::new();
+        for page in 1..=100 {
+            let batch: Vec<T> = self
+                .get(&format!("{endpoint}?per_page=100&page={page}"))
+                .await?;
+            let complete = batch.len() < 100;
+            entries.extend(batch);
+            if complete {
+                return Ok(entries);
+            }
+        }
+        Err("This PR exceeds Mäppchen's conversation download limit.".into())
+    }
+
+    pub async fn pull_conversation(&self, pull: &Pull) -> Result<crate::model::PullConversation> {
+        let comments_url = self.general_comments_endpoint(pull);
+        let reviews_url = format!("{}/reviews", self.endpoint(pull));
+        let (comments, mut reviews): (
+            Vec<crate::model::GeneralComment>,
+            Vec<crate::model::ReviewSummary>,
+        ) = tokio::try_join!(
+            self.conversation_pages(&comments_url),
+            self.conversation_pages(&reviews_url)
+        )?;
+        reviews.retain(|review| review.submitted_at.is_some() && review.state != "PENDING");
+        Ok(crate::model::PullConversation {
+            comments,
+            reviews,
+            complete: true,
+        })
+    }
+
+    pub async fn post_general_comment(
+        &self,
+        pull: &Pull,
+        body: &str,
+    ) -> std::result::Result<crate::model::GeneralComment, PublishError> {
+        self.post_comment(
+            self.general_comments_endpoint(pull),
+            json!({"body": body}),
+            "PR comment",
+        )
+        .await
+    }
+
     pub async fn review_thread_statuses(&self, pull: &Pull) -> Result<Vec<ThreadStatus>> {
         self.require_token()?;
         let query = "query($owner:String!,$repo:String!,$number:Int!,$cursor:String) {
@@ -534,8 +589,7 @@ impl<'a> GitHub<'a> {
         body: &str,
     ) -> std::result::Result<crate::model::ReviewComment, PublishError> {
         let url = format!("{}/comments/{thread}/replies", self.endpoint(pull));
-        self.post_review_comment(url, json!({"body": body}), "reply")
-            .await
+        self.post_comment(url, json!({"body": body}), "reply").await
     }
 
     pub async fn post_file_comment(
@@ -545,7 +599,7 @@ impl<'a> GitHub<'a> {
         body: &str,
     ) -> std::result::Result<crate::model::ReviewComment, PublishError> {
         let url = format!("{}/comments", self.endpoint(&snapshot.pull));
-        self.post_review_comment(
+        self.post_comment(
             url,
             json!({"body": body, "path": path, "commit_id": snapshot.head, "subject_type": "file"}),
             "file comment",
@@ -553,12 +607,12 @@ impl<'a> GitHub<'a> {
         .await
     }
 
-    async fn post_review_comment(
+    async fn post_comment<T: DeserializeOwned>(
         &self,
         url: String,
         payload: serde_json::Value,
         kind: &str,
-    ) -> std::result::Result<crate::model::ReviewComment, PublishError> {
+    ) -> std::result::Result<T, PublishError> {
         let response = self
             .request(self.client.post(url))
             .json(&payload)
@@ -713,6 +767,8 @@ impl<'a> GitHub<'a> {
             author: after.user.map(|user| user.login).unwrap_or_default(),
             base: after.base.sha,
             head: after.head.sha,
+            base_branch: after.base.branch,
+            head_branch: after.head.branch,
             files,
             outline: Vec::new(),
         })
@@ -1447,6 +1503,94 @@ mod tests {
     use super::*;
 
     #[test]
+    fn downloads_public_pr_comments_and_submitted_reviews_and_posts_a_general_comment() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut request = String::new();
+                reader.read_line(&mut request).unwrap();
+                let mut size = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        size = value.trim().parse().unwrap();
+                    }
+                }
+                let mut bytes = vec![0; size];
+                reader.read_exact(&mut bytes).unwrap();
+                let (status, data) = match request.trim_end() {
+                    "GET /repos/test/repo/issues/7/comments?per_page=100&page=1 HTTP/1.1" => (
+                        "200 OK",
+                        json!([
+                            {"id": 1, "body": "Hello", "created_at": "2026-12-30T08:00:00Z"}
+                        ]),
+                    ),
+                    "GET /repos/test/repo/pulls/7/reviews?per_page=100&page=1 HTTP/1.1" => (
+                        "200 OK",
+                        json!([
+                            {"id": 2, "body": "Looks good", "state": "APPROVED", "submitted_at": "2026-12-30T09:00:00Z"},
+                            {"id": 3, "body": "", "state": "COMMENTED", "submitted_at": "2026-12-30T09:10:00Z"},
+                            {"id": 4, "body": "Private draft", "state": "PENDING"}
+                        ]),
+                    ),
+                    "POST /repos/test/repo/issues/7/comments HTTP/1.1" => {
+                        assert_eq!(
+                            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                            json!({"body":"New comment"})
+                        );
+                        (
+                            "201 Created",
+                            json!({"id": 5, "body": "New comment", "created_at": "2026-12-30T10:00:00Z"}),
+                        )
+                    }
+                    _ => panic!("Unexpected request {request}"),
+                };
+                let data = data.to_string();
+                write!(socket, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{data}", data.len()).unwrap();
+            }
+        });
+        tauri::async_runtime::block_on(async {
+            let client = client().unwrap();
+            let github = GitHub {
+                client: &client,
+                api_root: &api,
+                token: None,
+            };
+            let pull = Pull::parse("https://github.com/test/repo/pull/7").unwrap();
+            let feed = github.pull_conversation(&pull).await.unwrap();
+            assert!(feed.complete);
+            assert_eq!(feed.comments[0].id, 1);
+            assert_eq!(
+                feed.reviews
+                    .iter()
+                    .map(|review| review.id)
+                    .collect::<Vec<_>>(),
+                [2, 3]
+            );
+            assert_eq!(
+                github
+                    .post_general_comment(&pull, "New comment")
+                    .await
+                    .ok()
+                    .unwrap()
+                    .id,
+                5
+            );
+        });
+        server.join().unwrap();
+    }
+
+    #[test]
     fn compares_the_pinned_head_and_rejects_a_different_merge_base() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let root = format!("http://{}", listener.local_addr().unwrap());
@@ -1495,6 +1639,8 @@ mod tests {
                 author: String::new(),
                 base: "0".repeat(40),
                 head: "c".repeat(40),
+                base_branch: None,
+                head_branch: None,
                 files: vec![],
                 outline: vec![],
             };
@@ -1574,6 +1720,8 @@ mod tests {
                 author: String::new(),
                 base: "0".repeat(40),
                 head: "c".repeat(40),
+                base_branch: None,
+                head_branch: None,
                 files: vec![],
                 outline: vec![],
             };
@@ -1674,6 +1822,8 @@ mod tests {
                         author: String::new(),
                         base: "base".into(),
                         head: "head".into(),
+                        base_branch: None,
+                        head_branch: None,
                         files: vec![],
                         outline: vec![],
                     })
@@ -1919,6 +2069,8 @@ mod tests {
                         author: String::new(),
                         base: "base".into(),
                         head: "head".into(),
+                        base_branch: None,
+                        head_branch: None,
                         files: vec![],
                         outline: vec![],
                     })
@@ -1944,6 +2096,7 @@ mod tests {
                     .into_iter()
                     .map(|id| crate::model::ReviewComment {
                         id,
+                        pull_request_review_id: None,
                         in_reply_to_id: None,
                         path: "src/lib.rs".into(),
                         line: Some(1),
@@ -2101,6 +2254,8 @@ mod tests {
                 author: String::new(),
                 base: "base".into(),
                 head: "saved-head".into(),
+                base_branch: None,
+                head_branch: None,
                 files: Vec::new(),
                 outline: Vec::new(),
             };
@@ -2177,6 +2332,7 @@ mod tests {
             };
             let head = Commit {
                 sha: "saved-head".into(),
+                branch: None,
                 repo: None,
             };
             let files = ["src/notes.md", "src/stale.txt", "src/lib.rs"]
@@ -2198,6 +2354,8 @@ mod tests {
                 author: String::new(),
                 base: "base".into(),
                 head: head.sha.clone(),
+                base_branch: None,
+                head_branch: None,
                 files,
                 outline: Vec::new(),
             };
@@ -2411,6 +2569,8 @@ mod tests {
                 author: "pullauthor".into(),
                 base: "base".into(),
                 head: "head".into(),
+                base_branch: None,
+                head_branch: None,
                 files: vec![],
                 outline: vec![],
             };
@@ -2541,6 +2701,8 @@ mod tests {
                 author: "test".into(),
                 base: "base".into(),
                 head: "downloaded-head".into(),
+                base_branch: None,
+                head_branch: None,
                 files: vec![],
                 outline: vec![],
             };

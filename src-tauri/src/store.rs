@@ -4,7 +4,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    Anchor, CachedThreads, Comparison, Draft, MentionUser, ReplyDraft, ReviewDraft, Side, Snapshot,
+    Anchor, CachedThreads, Comparison, ConversationState, Draft, GeneralComment, MentionUser,
+    PullConversation, ReplyDraft, ReviewDraft, Side, Snapshot,
 };
 
 pub type Result<T> = std::result::Result<T, String>;
@@ -22,6 +23,15 @@ fn decode<T: for<'a> Deserialize<'a>>(data: &str) -> Result<T> {
 }
 
 pub struct Store(Connection);
+
+pub struct DownloadedExtras {
+    pub revisions: Vec<(String, String)>,
+    pub commit_list: bool,
+    pub comparisons: Vec<String>,
+    pub all_context: bool,
+    pub context: std::collections::HashSet<String>,
+    pub mentions: bool,
+}
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -83,12 +93,22 @@ pub struct ReadingPosition {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResumeState {
+    #[serde(default)]
+    pub comparison: Option<ComparisonResume>,
     pub position: ReadingPosition,
     pub diff_mode: String,
     pub split_width: u8,
     pub collapsed_files: std::collections::BTreeMap<String, bool>,
     pub closed_directories: Vec<String>,
     pub horizontal_offsets: std::collections::BTreeMap<String, f64>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct ComparisonResume {
+    pub base: String,
+    pub end: Option<String>,
+    pub mode: String,
+    pub view: Box<ResumeState>,
 }
 
 #[derive(Serialize)]
@@ -109,6 +129,7 @@ pub struct Workspace {
     pub resume: Option<ResumeState>,
     pub refresh: Option<RefreshReport>,
     pub threads: Option<CachedThreads>,
+    pub conversation: ConversationState,
     pub replies: Vec<ReplyDraft>,
     pub thread_resolutions: Vec<crate::model::ThreadResolutionDraft>,
     pub progress: ReviewProgress,
@@ -223,6 +244,9 @@ impl Store {
                source TEXT NOT NULL,
                PRIMARY KEY(snapshot, path)
              );
+             CREATE TABLE IF NOT EXISTS full_context_downloads (
+               snapshot INTEGER PRIMARY KEY REFERENCES snapshots(id) ON DELETE CASCADE
+             );
              CREATE TABLE IF NOT EXISTS review_progress (
                snapshot INTEGER PRIMARY KEY REFERENCES snapshots(id) ON DELETE CASCADE,
                done INTEGER NOT NULL,
@@ -236,6 +260,11 @@ impl Store {
              CREATE TABLE IF NOT EXISTS review_threads (
                pr TEXT PRIMARY KEY,
                data TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS pr_conversation (
+               pr TEXT PRIMARY KEY,
+               feed TEXT,
+               draft TEXT NOT NULL DEFAULT ''
              );
              CREATE TABLE IF NOT EXISTS mention_candidates (
                pr TEXT PRIMARY KEY,
@@ -489,6 +518,69 @@ impl Store {
             )
             .map_err(db_error)?;
         Ok(())
+    }
+
+    pub fn conversation(&self, pr: &str) -> Result<ConversationState> {
+        let row: Option<(Option<String>, String)> = self
+            .0
+            .query_row(
+                "SELECT feed,draft FROM pr_conversation WHERE pr=?1",
+                [pr],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(db_error)?;
+        let Some((feed, draft)) = row else {
+            return Ok(ConversationState::default());
+        };
+        Ok(ConversationState {
+            feed: feed
+                .map(|data| decode(&data))
+                .transpose()?
+                .unwrap_or_default(),
+            draft,
+        })
+    }
+
+    pub fn save_conversation(&self, pr: &str, feed: &PullConversation) -> Result<()> {
+        self.0
+            .execute(
+                "INSERT INTO pr_conversation(pr,feed) VALUES (?1,?2)
+             ON CONFLICT(pr) DO UPDATE SET feed=excluded.feed",
+                params![pr, encode(feed)?],
+            )
+            .map_err(db_error)?;
+        Ok(())
+    }
+
+    pub fn save_general_comment(&self, pr: &str, draft: &str) -> Result<()> {
+        self.0
+            .execute(
+                "INSERT INTO pr_conversation(pr,draft) VALUES (?1,?2)
+             ON CONFLICT(pr) DO UPDATE SET draft=excluded.draft",
+                params![pr, draft],
+            )
+            .map_err(db_error)?;
+        Ok(())
+    }
+
+    pub fn finish_general_comment(
+        &self,
+        pr: &str,
+        draft: &str,
+        comment: GeneralComment,
+    ) -> Result<ConversationState> {
+        let tx = self.0.unchecked_transaction().map_err(db_error)?;
+        let mut state = self.conversation(pr)?;
+        state.feed.comments.retain(|saved| saved.id != comment.id);
+        state.feed.comments.push(comment);
+        self.save_conversation(pr, &state.feed)?;
+        if state.draft == draft {
+            state.draft.clear();
+            self.save_general_comment(pr, "")?;
+        }
+        tx.commit().map_err(db_error)?;
+        Ok(state)
     }
 
     fn thread_resolutions(&self, pr: &str) -> Result<Vec<crate::model::ThreadResolutionDraft>> {
@@ -790,6 +882,7 @@ impl Store {
             "DELETE FROM attempts WHERE pr=?1",
             "DELETE FROM review_drafts WHERE pr=?1",
             "DELETE FROM review_threads WHERE pr=?1",
+            "DELETE FROM pr_conversation WHERE pr=?1",
             "DELETE FROM mention_candidates WHERE pr=?1",
             "DELETE FROM reply_drafts WHERE pr=?1",
             "DELETE FROM thread_resolution_drafts WHERE pr=?1",
@@ -1018,6 +1111,7 @@ impl Store {
             cached_ranges,
             resume: self.resume(id)?,
             threads: self.threads(&pr)?,
+            conversation: self.conversation(&pr)?,
             replies,
             thread_resolutions: self.thread_resolutions(&pr)?,
             progress,
@@ -1195,6 +1289,62 @@ impl Store {
             .map_err(db_error)
     }
 
+    pub fn remember_full_context(&self, id: i64) -> Result<()> {
+        self.0
+            .execute(
+                "INSERT OR IGNORE INTO full_context_downloads(snapshot) VALUES (?1)",
+                [id],
+            )
+            .map_err(db_error)?;
+        Ok(())
+    }
+
+    pub fn downloaded_extras(&self, pr: &str) -> Result<DownloadedExtras> {
+        let values = |sql| -> Result<Vec<String>> {
+            self.0
+                .prepare(sql)
+                .map_err(db_error)?
+                .query_map([pr], |row| row.get(0))
+                .map_err(db_error)?
+                .collect::<rusqlite::Result<_>>()
+                .map_err(db_error)
+        };
+        let revisions = self
+            .0
+            .prepare("SELECT base,head FROM snapshots WHERE pr=?1")
+            .map_err(db_error)?
+            .query_map([pr], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(db_error)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(db_error)?;
+        let (commit_list, all_context) = self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM comparison_commit_lists JOIN snapshots ON snapshot=id WHERE pr=?1),
+                    EXISTS(SELECT 1 FROM full_context_downloads JOIN snapshots ON snapshot=id WHERE pr=?1)",
+            [pr], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).map_err(db_error)?;
+        Ok(DownloadedExtras {
+            revisions,
+            commit_list,
+            all_context,
+            comparisons: values("SELECT DISTINCT comparisons.base FROM comparisons JOIN snapshots ON snapshot=id WHERE pr=?1")?,
+            context: values("SELECT DISTINCT path FROM file_context JOIN snapshots ON snapshot=id WHERE pr=?1")?.into_iter().collect(),
+            mentions: self.mention_candidates(pr)?.is_some(),
+        })
+    }
+
+    pub fn carry_comparison_ranges(&self, id: i64, pr: &str) -> Result<()> {
+        // An explicit base and end identify an immutable diff.
+        self.0
+            .execute(
+                "INSERT OR IGNORE INTO comparison_ranges(snapshot,base,end_commit,data)
+             SELECT ?1,comparison_ranges.base,end_commit,comparison_ranges.data
+             FROM comparison_ranges JOIN snapshots ON snapshot=id WHERE pr=?2 AND snapshot<>?1",
+                params![id, pr],
+            )
+            .map_err(db_error)?;
+        Ok(())
+    }
+
     pub fn save_file_context(&self, id: i64, path: &str, source: &str) -> Result<()> {
         self.0
             .execute(
@@ -1292,6 +1442,110 @@ mod tests {
     use crate::model::{Anchor, Pull, Side};
 
     #[test]
+    fn saved_comparison_view_survives_storage_and_legacy_positions_still_load() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("resume.sqlite3");
+        let store = Store::open(&path).unwrap();
+        let snapshot = Snapshot {
+            pull: Pull::parse("https://github.com/test/repo/pull/42").unwrap(),
+            title: String::new(),
+            description: String::new(),
+            author: String::new(),
+            base: "a".repeat(40),
+            head: "d".repeat(40),
+            base_branch: None,
+            head_branch: None,
+            files: vec![],
+            outline: vec![],
+        };
+        let id = store.put_snapshot(snapshot).unwrap();
+        let legacy = serde_json::json!({
+            "position": {"top": 30.0,"line":null,"lineOffset":0.0,"path":null,"fileOffset":0.0},
+            "diffMode":"split","splitWidth":50,"collapsedFiles":{},"closedDirectories":[],"horizontalOffsets":{}
+        });
+        let mut resume: ResumeState = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(resume.comparison.is_none());
+        let mut view: ResumeState = serde_json::from_value(legacy).unwrap();
+        view.position.top = 742.0;
+        resume.comparison = Some(ComparisonResume {
+            base: "b".repeat(40),
+            end: Some("c".repeat(40)),
+            mode: "custom".into(),
+            view: Box::new(view),
+        });
+        store.save_resume(id, &resume).unwrap();
+        drop(store);
+        let reopened = Store::open(&path)
+            .unwrap()
+            .workspace(id)
+            .unwrap()
+            .resume
+            .unwrap();
+        assert_eq!(reopened.position.top, 30.0);
+        let comparison = reopened.comparison.unwrap();
+        assert_eq!(comparison.base, "b".repeat(40));
+        assert_eq!(comparison.end, Some("c".repeat(40)));
+        assert_eq!(comparison.view.position.top, 742.0);
+    }
+
+    #[test]
+    fn refresh_finds_downloaded_extras_on_earlier_revisions_of_the_same_pr() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let mut snapshot = Snapshot {
+            pull: Pull::parse("https://github.com/lens/example/pull/21").unwrap(),
+            title: String::new(),
+            description: String::new(),
+            author: "reviewer".into(),
+            base: "a".repeat(40),
+            head: "b".repeat(40),
+            base_branch: None,
+            head_branch: None,
+            files: vec![],
+            outline: vec!["Explicitly generated".into()],
+        };
+        let key = snapshot.pull.key();
+        let first = store.put_snapshot(snapshot.clone()).unwrap();
+        let comparison = Comparison {
+            base: snapshot.base.clone(),
+            files: vec![],
+        };
+        store.save_comparison(first, &comparison).unwrap();
+        store
+            .save_comparison_range(first, &snapshot.head, &comparison)
+            .unwrap();
+        store.save_comparison_commits(first, &[]).unwrap();
+        store.save_mention_candidates(first, &key, &[]).unwrap();
+        store
+            .save_file_context(first, "fixture.rs", "cached source")
+            .unwrap();
+        store.remember_full_context(first).unwrap();
+
+        let previous_head = std::mem::replace(&mut snapshot.head, "c".repeat(40));
+        snapshot.outline.clear();
+        let latest = store.put_revision(Some(first), snapshot).unwrap();
+        let extras = store.downloaded_extras(&key).unwrap();
+        assert_eq!(extras.revisions.len(), 2);
+        assert!(extras.commit_list && extras.all_context && extras.mentions);
+        assert_eq!(extras.comparisons, [comparison.base.clone()]);
+        assert!(extras.context.contains("fixture.rs"));
+        assert!(store.workspace(latest).unwrap().snapshot.outline.is_empty());
+        assert!(store
+            .comparison(latest, &comparison.base)
+            .unwrap()
+            .is_none());
+        store.carry_comparison_ranges(latest, &key).unwrap();
+        assert!(store
+            .comparison_at(latest, &comparison.base, Some(&previous_head))
+            .unwrap()
+            .is_some());
+        let other = store.downloaded_extras("lens/example#22").unwrap();
+        assert!(!other.commit_list && !other.all_context && !other.mentions);
+        assert!(
+            other.context.is_empty() && other.comparisons.is_empty() && other.revisions.is_empty()
+        );
+    }
+
+    #[test]
     fn comparisons_use_a_completed_revision_and_survive_reopening() {
         let directory = tempfile::tempdir().unwrap();
         let database = directory.path().join("maeppchen.sqlite3");
@@ -1302,6 +1556,8 @@ mod tests {
             author: "reviewer".into(),
             base: "0".repeat(40),
             head: "a".repeat(40),
+            base_branch: None,
+            head_branch: None,
             files: vec![],
             outline: vec![],
         };
@@ -1401,6 +1657,8 @@ mod tests {
             author: "reviewer".into(),
             base: "base".into(),
             head: "head".into(),
+            base_branch: None,
+            head_branch: None,
             files: vec![],
             outline: vec![],
         };
@@ -1478,6 +1736,8 @@ mod tests {
             author: "reviewer".into(),
             base: "base".into(),
             head: "first".into(),
+            base_branch: None,
+            head_branch: None,
             files: vec![],
             outline: vec![],
         };
@@ -1603,6 +1863,8 @@ mod tests {
             author: "reviewer".into(),
             base: "base".into(),
             head: "first".into(),
+            base_branch: Some("main".into()),
+            head_branch: Some("review/substitution".into()),
             outline: vec!["Summary".into()],
             files: vec![
                 file("moved.rs", &[(1, "unique"), (2, "ambiguous")]),
@@ -1635,6 +1897,7 @@ mod tests {
             .save_resume(
                 first,
                 &ResumeState {
+                    comparison: None,
                     position: ReadingPosition {
                         top: 610.0,
                         line: Some(r#"["moved.rs","RIGHT",1]"#.into()),
@@ -1652,6 +1915,7 @@ mod tests {
             .unwrap();
         let comment = ReviewComment {
             id: 123,
+            pull_request_review_id: None,
             in_reply_to_id: None,
             path: "moved.rs".into(),
             line: Some(1),
@@ -1697,6 +1961,22 @@ mod tests {
             &[(11, "unique"), (12, "ambiguous"), (13, "ambiguous")],
         );
         let refreshed = store.put_revision(Some(first), snapshot).unwrap();
+        store
+            .save_general_comment(&key, "An offline comment")
+            .unwrap();
+        store
+            .save_conversation(
+                &key,
+                &PullConversation {
+                    complete: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            store.workspace(refreshed).unwrap().conversation.draft,
+            "An offline comment"
+        );
         let person = MentionUser {
             login: "teammate".into(),
             name: Some("Test Person".into()),
@@ -1727,6 +2007,11 @@ mod tests {
 
         let mut store = Store::open(&db).unwrap();
         let workspace = store.workspace(refreshed).unwrap();
+        assert_eq!(workspace.snapshot.base_branch.as_deref(), Some("main"));
+        assert_eq!(
+            workspace.snapshot.head_branch.as_deref(),
+            Some("review/substitution")
+        );
         assert!(matches!(
             store.mention_candidates(&key).unwrap(),
             Some(CachedMentions::Profiles(users)) if users == [person.clone()]
@@ -1771,6 +2056,7 @@ mod tests {
                 123,
                 ReviewComment {
                     id: 124,
+                    pull_request_review_id: None,
                     in_reply_to_id: Some(123),
                     ..comment
                 },
@@ -1779,12 +2065,15 @@ mod tests {
         assert!(store.workspace(refreshed).unwrap().replies.is_empty());
         assert_eq!(store.threads(&key).unwrap().unwrap().comments.len(), 2);
         store.delete_pull(refreshed, |_| Ok(())).unwrap();
+        assert!(store.conversation(&key).unwrap().draft.is_empty());
+        assert!(!store.conversation(&key).unwrap().feed.complete);
         store
             .save_mention_candidates(first, &key, &[person])
             .unwrap();
         for table in [
             "review_positions",
             "refresh_reports",
+            "full_context_downloads",
             "review_threads",
             "mention_candidates",
             "reply_drafts",
@@ -1811,6 +2100,8 @@ mod tests {
             author: "reviewer".into(),
             base: "base".into(),
             head: "original".into(),
+            base_branch: None,
+            head_branch: None,
             files: vec![],
             outline: vec!["Adds a regression test".into()],
         };

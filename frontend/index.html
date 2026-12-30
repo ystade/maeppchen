@@ -11,7 +11,10 @@
 </head>
 <body>
   <header class="topbar">
-    <button id="home-button" class="brand" type="button" title="Open review library"><span class="brand-mark" aria-hidden="true"></span>Mäppchen</button>
+    <button id="home-button" class="brand" type="button" title="Open review library">
+      <img class="brand-mark" src="./maeppchen-icon.png" width="30" height="30" alt="">
+      Mäppchen
+    </button>
     <span class="top-divider" aria-hidden="true"></span>
     <span id="breadcrumb">Review library</span>
     <div class="top-actions">
@@ -67,12 +70,17 @@
   </dialog>
   <dialog id="offline-readiness" aria-labelledby="offline-title">
     <div class="dialog-head">
-      <h2 id="offline-title">Offline readiness</h2>
+      <div>
+        <h2 id="offline-title">Offline options</h2>
+        <p>The diff is saved. Choose what else to prepare for this PR.</p>
+      </div>
       <button type="button" class="quiet" id="offline-close">Done</button>
     </div>
     <div id="offline-details"></div>
-    <p id="offline-status" role="status"></p>
-    <div class="modal-actions"><button type="button" id="offline-download" class="primary">Download selected</button></div>
+    <div class="offline-footer">
+      <p id="offline-status" role="status"></p>
+      <button type="button" id="offline-download" class="primary">Download selected</button>
+    </div>
   </dialog>
   <dialog id="base-picker" aria-labelledby="base-picker-title">
     <form>
@@ -90,12 +98,10 @@
           </div>
           <div id="base-choices" role="group" aria-labelledby="base-choices-title"></div>
         </section>
-        <div class="base-end-row">
-          <label for="base-end">End commit</label>
-          <select id="base-end"></select>
-        </div>
+        <select id="base-end" hidden aria-hidden="true" tabindex="-1"></select>
       </fieldset>
       <p id="base-picker-status" class="error-text" role="status"></p>
+      <p class="base-range-note">Click a commit to compare it to HEAD. Shift-click another commit to select a range. Refresh PR if this download is incomplete.</p>
       <div class="modal-actions">
         <button id="compare-cancel" type="button" class="quiet">Cancel</button>
         <button id="compare-submit" class="primary">Compare</button>
@@ -117,17 +123,6 @@
     <div id="rust-definition-path" class="mono"></div>
     <pre id="rust-definition-source" tabindex="0" aria-label="Definition source" hidden></pre>
     <div id="rust-definition-tooltip" class="rust-tooltip" role="tooltip" hidden></div>
-  </dialog>
-  <dialog id="review-threads" aria-labelledby="review-threads-title">
-    <div class="dialog-head">
-      <h2 id="review-threads-title">GitHub review threads</h2>
-      <div class="thread-actions">
-        <button id="sync-review-threads" class="quiet" type="button">Download threads</button>
-        <button id="close-review-threads" class="quiet" type="button">Done</button>
-      </div>
-    </div>
-    <p id="review-threads-status" role="status"></p>
-    <div id="review-thread-list"></div>
   </dialog>
   <dialog id="settings">
     <div class="dialog-head">

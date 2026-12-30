@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
+    sync::mpsc,
     time::timeout,
 };
 
@@ -21,6 +22,7 @@ use crate::{
 
 const MAX_SOURCE: u64 = 2 * 1024 * 1024;
 const MAX_MESSAGE: usize = 8 * 1024 * 1024;
+const RUST_LIBRARY: &str = "lib/rustlib/src/rust/library";
 
 #[derive(Default)]
 pub struct RustHover {
@@ -194,14 +196,25 @@ fn definition_location(root: &Path, location: &Value) -> Option<DefinitionLocati
     })
 }
 
-fn project_sources(root: &Path, project: &Value) -> Vec<PathBuf> {
+fn project_sources(root: &Path, project: &Value, library: Option<&Path>) -> Vec<PathBuf> {
     let mut roots = BTreeSet::new();
     let mut files = BTreeSet::new();
     let mut directories = BTreeSet::new();
+    let cargo_cache = root.join(".maeppchen-cargo");
     for krate in project["crates"].as_array().into_iter().flatten() {
         if let Some(path) = krate["root_module"].as_str().map(Path::new) {
+            if !path.starts_with(root) || path.starts_with(&cargo_cache) {
+                continue;
+            }
             roots.insert(path.to_path_buf());
             directories.extend(path.parent().map(Path::to_path_buf));
+        }
+    }
+    if let Some(library) = library {
+        for name in ["core", "alloc", "std", "proc_macro", "test"] {
+            let source = library.join(name).join("src");
+            roots.insert(source.join("lib.rs"));
+            directories.insert(source);
         }
     }
     let mut visited = HashSet::new();
@@ -218,7 +231,7 @@ fn project_sources(root: &Path, project: &Value) -> Vec<PathBuf> {
                 continue;
             };
             let path = entry.path();
-            if kind.is_dir() {
+            if kind.is_dir() && path != cargo_cache {
                 pending.push(path);
             } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
                 files.insert(path);
@@ -226,9 +239,6 @@ fn project_sources(root: &Path, project: &Value) -> Vec<PathBuf> {
         }
     }
     files.retain(|path| !roots.contains(path));
-    let cargo_cache = root.join(".maeppchen-cargo");
-    let mut roots: Vec<_> = roots.into_iter().collect();
-    roots.sort_by_key(|path| path.starts_with(&cargo_cache));
     roots.into_iter().chain(files).collect()
 }
 
@@ -241,6 +251,7 @@ fn file_url(path: &Path) -> Result<String> {
 fn configuration() -> Value {
     json!({
         "checkOnSave": false,
+        "diagnostics": {"enable": false},
         "files": {"watcher": "client"},
         "cargo": {
             "autoreload": false,
@@ -308,18 +319,24 @@ const SOURCE_SANDBOX: &str = r#"
             (subpath "/private/var/folders") (subpath "/private/var/root")
             (subpath "/private/etc") (subpath "/opt") (subpath "/usr/local"))
         (require-not
-            (require-any (literal (param "ANALYZER")) (subpath (param "SOURCE")) (subpath (param "SYSROOT"))))))
+            (require-any (literal (param "ANALYZER")) (subpath (param "SOURCE"))
+                (subpath (param "SYSROOT")) (subpath (param "SYSROOT_SRC"))))))
 "#;
 
-async fn local_sysroot(search: &[PathBuf]) -> Option<PathBuf> {
-    let path = std::env::join_paths(search).ok()?;
+fn standard_library(sysroot: &Path) -> Option<PathBuf> {
+    let library = std::fs::canonicalize(sysroot.join(RUST_LIBRARY)).ok()?;
+    library.join("std/src/lib.rs").is_file().then_some(library)
+}
+
+async fn compiler_sysroot(rustc: &Path, root: &Path) -> Option<PathBuf> {
     let output = timeout(
         Duration::from_secs(5),
-        Command::new("rustc")
+        Command::new(rustc)
             .args(["--print", "sysroot"])
-            .env("PATH", path)
+            .current_dir(root)
             .env("RUSTUP_AUTO_INSTALL", "0")
             .kill_on_drop(true)
+            .stdin(Stdio::null())
             .output(),
     )
     .await
@@ -332,10 +349,42 @@ async fn local_sysroot(search: &[PathBuf]) -> Option<PathBuf> {
     std::fs::canonicalize(root.trim()).ok()
 }
 
+fn analyzer_sysroot(executable: &Path) -> Option<&Path> {
+    executable
+        .parent()
+        .and_then(Path::parent)
+        .filter(|path| path.join("lib/rustlib").is_dir())
+}
+
+async fn analysis_sysroot(
+    preferred: Option<&Path>,
+    root: &Path,
+    search: &[PathBuf],
+) -> Option<PathBuf> {
+    let mut fallback = preferred.map(Path::to_path_buf);
+    if fallback.as_deref().and_then(standard_library).is_some() {
+        return fallback;
+    }
+    // rust-analyzer and rustc can come from different installations.
+    let mut checked = HashSet::new();
+    for rustc in search.iter().map(|dir| dir.join("rustc")) {
+        if !rustc.is_file() || !checked.insert(rustc.clone()) {
+            continue;
+        }
+        if let Some(sysroot) = compiler_sysroot(&rustc, root).await {
+            if standard_library(&sysroot).is_some() {
+                return Some(sysroot);
+            }
+            fallback.get_or_insert(sysroot);
+        }
+    }
+    fallback
+}
+
 struct Server {
     _child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    messages: mpsc::Receiver<Result<Value>>,
     next_id: u64,
     opened: HashSet<String>,
 }
@@ -357,10 +406,8 @@ impl Server {
         }
         let executable = std::fs::canonicalize(analyzer_path(root, &search).await?)
             .map_err(|_| "The rust-analyzer executable could not be found.")?;
-        let sysroot = match executable.parent().and_then(Path::parent) {
-            Some(path) if path.join("lib/rustlib").is_dir() => Some(path.to_path_buf()),
-            _ => local_sysroot(&search).await,
-        };
+        let analyzer_toolchain = analyzer_sysroot(&executable);
+        let sysroot = analysis_sysroot(analyzer_toolchain, root, &search).await;
         let mut project: Value = serde_json::from_slice(
             &std::fs::read(root.join(CARGO_PROJECT))
                 .or_else(|_| std::fs::read(root.join(PROJECT)))
@@ -374,10 +421,15 @@ impl Server {
                 }
             }
         }
-        if let Some(sysroot) = &sysroot {
-            project["sysroot"] = json!(sysroot);
+        let compiler = analyzer_toolchain.or(sysroot.as_deref());
+        let library = sysroot.as_deref().and_then(standard_library);
+        if let Some(compiler) = compiler {
+            project["sysroot"] = json!(compiler);
         }
-        let files = project_sources(root, &project);
+        if let Some(library) = &library {
+            project["sysroot_src"] = json!(library);
+        }
+        let files = project_sources(root, &project, library.as_deref());
         let mut settings = configuration();
         settings["linkedProjects"] = json!([&project]);
         let mut command = Command::new("/usr/bin/sandbox-exec");
@@ -389,9 +441,11 @@ impl Server {
             .arg("-D")
             .arg(format!("SOURCE={}", root.display()))
             .arg("-D")
+            .arg(format!("SYSROOT={}", compiler.unwrap_or(root).display()))
+            .arg("-D")
             .arg(format!(
-                "SYSROOT={}",
-                sysroot.as_deref().unwrap_or(root).display()
+                "SYSROOT_SRC={}",
+                library.as_deref().unwrap_or(root).display()
             ))
             .arg(executable);
         command
@@ -416,10 +470,30 @@ impl Server {
             .stdout
             .take()
             .ok_or("rust-analyzer output is unavailable.")?;
+        let (sender, messages) = mpsc::channel(16);
+        // Drain notifications even while we send files. Otherwise both ends
+        // can fill their pipes before the first hover request.
+        tokio::spawn(async move {
+            let mut stdout = BufReader::new(stdout);
+            loop {
+                match Self::read(&mut stdout).await {
+                    Ok(message) if message["id"].is_null() => {}
+                    Ok(message) => {
+                        if sender.send(Ok(message)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        let _ = sender.send(Err(error)).await;
+                        break;
+                    }
+                }
+            }
+        });
         let mut server = Self {
             _child: child,
             stdin,
-            stdout: BufReader::new(stdout),
+            messages,
             next_id: 1,
             opened: HashSet::new(),
         };
@@ -444,22 +518,46 @@ impl Server {
         .await
         .map_err(|_| "rust-analyzer did not initialize in time.")??;
         server.notify("initialized", json!({})).await?;
-        // The cache is immutable, so Mäppchen supplies file notifications directly.
-        // This also loads nested modules when the sandboxed server's directory scan
-        // finishes without populating its virtual file system.
-        for batch in files.chunks(384) {
-            let changes: Vec<_> = batch
-                .iter()
-                .filter_map(|path| Some(json!({"uri": file_url(path).ok()?, "type": 1})))
-                .collect();
-            server
-                .notify(
-                    "workspace/didChangeWatchedFiles",
-                    json!({"changes": changes}),
-                )
-                .await?;
-        }
+        // The offline JSON workspace can finish scanning with crate roots, modules,
+        // and the standard prelude absent from the analyzer's VFS. Supply their
+        // original contents through LSP so module and macro resolution can index them.
+        timeout(
+            Duration::from_secs(30),
+            server.load_sources(root, library.as_deref(), files),
+        )
+        .await
+        .map_err(|_| "rust-analyzer timed out loading the cached project.")??;
         Ok(server)
+    }
+
+    async fn load_sources(
+        &mut self,
+        root: &Path,
+        library: Option<&Path>,
+        files: Vec<PathBuf>,
+    ) -> Result<()> {
+        for path in files {
+            let Some((path, source)) =
+                local_source(root, &path).or_else(|| local_source(library?, &path))
+            else {
+                continue;
+            };
+            self.open_source(&file_url(&path)?, &source).await?;
+        }
+        Ok(())
+    }
+
+    async fn open_source(&mut self, uri: &str, text: &str) -> Result<()> {
+        if self.opened.insert(uri.to_owned()) {
+            self.notify(
+                "textDocument/didOpen",
+                json!({
+                    "textDocument": {"uri": uri, "languageId": "rust", "version": 1, "text": text}
+                }),
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     async fn query_position(
@@ -470,15 +568,7 @@ impl Server {
         line: u32,
         column: u32,
     ) -> Result<Value> {
-        if self.opened.insert(uri.to_owned()) {
-            self.notify(
-                "textDocument/didOpen",
-                json!({
-                    "textDocument": {"uri": uri, "languageId": "rust", "version": 1, "text": text}
-                }),
-            )
-            .await?;
-        }
+        self.open_source(uri, text).await?;
         self.request(
             method,
             json!({
@@ -499,7 +589,11 @@ impl Server {
         self.send(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
             .await?;
         loop {
-            let message = self.read().await?;
+            let message = self
+                .messages
+                .recv()
+                .await
+                .ok_or("rust-analyzer disconnected.")??;
             if let Some(method) = message["method"].as_str() {
                 if !message["id"].is_null() {
                     let result = if method == "workspace/configuration" {
@@ -540,12 +634,11 @@ impl Server {
             .map_err(|_| "rust-analyzer disconnected.".into())
     }
 
-    async fn read(&mut self) -> Result<Value> {
+    async fn read(stdout: &mut BufReader<ChildStdout>) -> Result<Value> {
         let mut size = None;
         loop {
             let mut line = String::new();
-            let count = self
-                .stdout
+            let count = stdout
                 .read_line(&mut line)
                 .await
                 .map_err(|_| "Could not read rust-analyzer output.")?;
@@ -568,7 +661,7 @@ impl Server {
             .filter(|size| *size <= MAX_MESSAGE)
             .ok_or("Invalid rust-analyzer message size.")?;
         let mut bytes = vec![0; size];
-        self.stdout
+        stdout
             .read_exact(&mut bytes)
             .await
             .map_err(|_| "rust-analyzer ended an incomplete message.")?;
@@ -644,7 +737,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a locally installed rust-analyzer"]
+    #[ignore = "requires a locally installed rust-analyzer and standard-library sources"]
     fn gets_type_information_from_rust_analyzer() {
         tauri::async_runtime::block_on(async {
             let directory = tempfile::tempdir().unwrap();
@@ -674,18 +767,28 @@ mod tests {
                             item.path.ends_with("helper/src/types.rs") && item.line == 2
                         }));
                         let method_line = "pub fn use_method() -> u32 { helper::Counter.value() }";
+                        let macro_line =
+                            "pub fn assert_method() { assert!(helper::Counter.value() > 0); }";
                         for (number, source, symbol, target, docs) in [
                             (1, line, "double", 4, "Double the input."),
                             (2, method_line, "value", 8, "Return the current value."),
+                            (4, macro_line, "value", 8, "Return the current value."),
                         ] {
                             let column = source.find(symbol).unwrap() as u32;
-                            let signature = hover
-                                .hover(1, "src/lib.rs", number, column, source)
-                                .await
-                                .unwrap()
-                                .unwrap();
-                            assert!(signature.contains(&format!("fn {symbol}")));
-                            assert!(signature.contains(docs));
+                            let mut signature = None;
+                            for _ in 0..20 {
+                                signature = hover
+                                    .hover(1, "src/lib.rs", number, column, source)
+                                    .await
+                                    .unwrap();
+                                if signature.is_some() {
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(300)).await;
+                            }
+                            let signature = signature.unwrap_or_default();
+                            assert!(signature.contains(&format!("fn {symbol}")), "{source}");
+                            assert!(signature.contains(docs), "{source}");
                             let definitions = hover
                                 .definition(1, "src/lib.rs", number, column, source)
                                 .await
@@ -693,6 +796,27 @@ mod tests {
                             assert!(definitions.iter().any(|item| {
                                 item.path.ends_with("helper/src/types.rs") && item.line == target
                             }));
+                        }
+                        let source = "pub fn standard_library() { let text = String::from(\"hi\"); let length = text.len(); }";
+                        for (symbol, expected) in
+                            [("String", "pub struct String"), ("length", "usize")]
+                        {
+                            let column = source.find(symbol).unwrap() as u32;
+                            let mut hint = None;
+                            for _ in 0..20 {
+                                hint = hover
+                                    .hover(1, "src/lib.rs", 3, column, source)
+                                    .await
+                                    .unwrap();
+                                if hint.as_deref().is_some_and(|text| text.contains(expected)) {
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(300)).await;
+                            }
+                            assert!(
+                                hint.as_deref().is_some_and(|text| text.contains(expected)),
+                                "{symbol}: {hint:?}"
+                            );
                         }
                         return;
                     }

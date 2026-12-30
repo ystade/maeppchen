@@ -547,7 +547,7 @@ pub(crate) mod tests {
             ),
             (
                 "example/src/lib.rs",
-                "pub fn make_number() -> helper::Number { helper::double(19) }\npub fn use_method() -> u32 { helper::Counter.value() }\n",
+                "pub fn make_number() -> helper::Number { helper::double(19) }\npub fn use_method() -> u32 { helper::Counter.value() }\npub fn standard_library() { let text = String::from(\"hi\"); let length = text.len(); }\npub fn assert_method() { assert!(helper::Counter.value() > 0); }\n",
             ),
             (
                 "example/helper/Cargo.toml",

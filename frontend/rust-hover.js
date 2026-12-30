@@ -79,6 +79,7 @@ function showSource(source, text, line, highlight) {
   const selection = line - 1;
   let start = Math.max(0, selection - 24);
   let end = Math.min(lines.length, start + pageSize);
+  start = Math.max(0, end - pageSize);
   const rows = (from, to) => lines.slice(from, to).map((text, offset) => {
     const number = from + offset + 1;
     const row = document.createElement('span');
@@ -98,7 +99,10 @@ function showSource(source, text, line, highlight) {
   source.hidden = false;
   source.scrollLeft = 0;
   const current = source.children[selection - start];
-  source.scrollTop = current ? current.offsetTop - source.clientHeight / 3 : 0;
+  const positionSelection = () => {
+    source.scrollTop = current ? current.offsetTop - source.clientHeight / 3 : 0;
+  };
+  positionSelection();
   source.onscroll = () => {
     if (start && source.scrollTop <= 64) {
       const height = source.scrollHeight;
@@ -114,6 +118,11 @@ function showSource(source, text, line, highlight) {
       end = later;
     }
   };
+  requestAnimationFrame(() => {
+    if (!source.isConnected || source.hidden) return;
+    positionSelection();
+    source.onscroll();
+  });
 }
 
 function peekDefinition(options, point) {

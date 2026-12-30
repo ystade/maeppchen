@@ -21,10 +21,14 @@ fn pull_path(root: &Path, pull: &Pull) -> PathBuf {
 }
 
 pub fn revision_path(root: &Path, snapshot: &Snapshot) -> Result<PathBuf> {
-    if !is_commit(&snapshot.base) || !is_commit(&snapshot.head) {
+    revision_path_at(root, &snapshot.pull, &snapshot.base, &snapshot.head)
+}
+
+pub fn revision_path_at(root: &Path, pull: &Pull, base: &str, head: &str) -> Result<PathBuf> {
+    if !is_commit(base) || !is_commit(head) {
         return Err("The downloaded PR has an invalid commit SHA.".into());
     }
-    Ok(pull_path(root, &snapshot.pull).join(format!("{}-{}", snapshot.base, snapshot.head)))
+    Ok(pull_path(root, pull).join(format!("{base}-{head}")))
 }
 
 pub fn remove_pull(root: &Path, pull: &Pull) -> Result<()> {
@@ -75,9 +79,7 @@ async fn fetch(path: &Path, url: &str, commits: &[String], token: Option<&str>) 
     if commits.is_empty() || commits.iter().any(|sha| !is_commit(sha)) {
         return Err("The PR’s commit list contains an invalid SHA.".into());
     }
-    if path.is_dir() {
-        return Ok(());
-    }
+    let existing = path.is_dir();
     let parent = path.parent().ok_or("Invalid PR history directory.")?;
     std::fs::create_dir_all(parent)
         .map_err(|error| format!("Could not create the history cache: {error}"))?;
@@ -85,18 +87,20 @@ async fn fetch(path: &Path, url: &str, commits: &[String], token: Option<&str>) 
         .prefix(".download-")
         .tempdir_in(parent)
         .map_err(|error| format!("Could not create the history cache: {error}"))?;
-    if !git(staging.path())
-        .args(["init", "--bare", "--quiet", "--template="])
-        .status()
-        .await
-        .map_err(|_| {
-            "Could not start Git. Install the macOS Command Line Tools to download PR history."
-        })?
-        .success()
+    let target = if existing { path } else { staging.path() };
+    if !existing
+        && !git(target)
+            .args(["init", "--bare", "--quiet", "--template="])
+            .status()
+            .await
+            .map_err(|_| {
+                "Could not start Git. Install the macOS Command Line Tools to download PR history."
+            })?
+            .success()
     {
         return Err("Could not initialize local Git storage for the PR.".into());
     }
-    let mut command = git(staging.path());
+    let mut command = git(target);
     command.args([
         "-c",
         "http.followRedirects=false",
@@ -147,7 +151,7 @@ async fn fetch(path: &Path, url: &str, commits: &[String], token: Option<&str>) 
         return Err("Git could not fetch all PR commits. Check your connection and GitHub repository access.".into());
     }
 
-    let refs = git(staging.path())
+    let refs = git(target)
         .args(["for-each-ref", "--format=%(objectname)", "refs/maeppchen/"])
         .output()
         .await
@@ -156,8 +160,10 @@ async fn fetch(path: &Path, url: &str, commits: &[String], token: Option<&str>) 
     if !refs.status.success() || commits.iter().any(|sha| !received.contains(sha.as_bytes())) {
         return Err("GitHub did not return all the requested PR commits.".into());
     }
-    std::fs::rename(staging.path(), path)
-        .map_err(|error| format!("Could not save downloaded PR history: {error}"))?;
+    if !existing {
+        std::fs::rename(staging.path(), path)
+            .map_err(|error| format!("Could not save downloaded PR history: {error}"))?;
+    }
     Ok(())
 }
 
@@ -208,6 +214,25 @@ pub async fn compare(path: &Path, base: String, end: String) -> Result<Compariso
         .await
         .map_err(|_| "Local diff parsing was interrupted.")??;
     Ok(Comparison { base, files })
+}
+
+pub async fn commit_subject(path: &Path, sha: &str) -> Option<String> {
+    if !is_commit(sha) {
+        return None;
+    }
+    let output = tokio::time::timeout(
+        Duration::from_secs(5),
+        git(path)
+            .args(["show", "-s", "--format=%s", sha, "--"])
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8(output.stdout).ok()?.trim().to_owned())
 }
 
 fn parse_diff(bytes: &[u8]) -> Result<Vec<File>> {
@@ -341,6 +366,8 @@ mod tests {
                 author: String::new(),
                 base: "a".repeat(40),
                 head: head.clone(),
+                base_branch: None,
+                head_branch: None,
                 files: vec![],
                 outline: vec![],
             };
@@ -355,6 +382,11 @@ mod tests {
             .await
             .unwrap();
             drop(source);
+            assert_eq!(
+                commit_subject(&path, &middle).await.as_deref(),
+                Some("Middle")
+            );
+            assert_eq!(commit_subject(&path, &head).await.as_deref(), Some("Head"));
 
             let comparison = compare(&path, first.clone(), middle.clone()).await.unwrap();
             let file = |name| {

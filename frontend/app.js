@@ -15,7 +15,8 @@ const invoke = (command, args) => native ? native.invoke(command, args)
 const find = id => document.getElementById(id);
 const screen = find('screen');
 const commentPoints = new WeakMap();
-const downloadOptionKeys = ['history', 'context', 'threads', 'mentions', 'rust', 'outline'];
+const requiredDownloads = ['rust', 'context', 'history', 'threads', 'mentions', 'checkpoint'];
+const downloadOptionKeys = ['outline'];
 const savedDownloadOptions = (localStorage.getItem('download-options') || '').split(',')
   .filter(key => downloadOptionKeys.includes(key));
 const state = {
@@ -28,19 +29,22 @@ const state = {
   splitWidth: Number(localStorage.getItem('split-width')) || 50, resumeTimer: null,
   resumeWrite: Promise.resolve(), pendingResume: null, writingResume: false,
   threadRequests: new Map(), threadErrors: new Map(), replyPublishing: new Set(),
+  conversationRequests: new Map(), conversationErrors: new Map(), generalCommentPosts: new Set(),
   inlineThreads: null,
+  reviewTab: 'files', overviewTop: 0, diffTabPosition: null,
+  hiddenThreadPanels: new Set(), threadExpanded: new Map(),
   contextFiles: new Map(),
   comparison: null, comparisonRequest: null, fullView: null, feedbackTarget: null,
 };
 const mentionLookups = new WeakMap();
-function lookupMentions(workspace, online, retry = false) {
+function lookupMentions(workspace, online, { retry = false, refresh = false } = {}) {
   if (!workspace) return null;
   const previous = mentionLookups.get(workspace);
-  if (previous && (previous.online === online || (!online && previous.loaded)) && !(retry && previous.failed)) {
+  if (!refresh && previous && (previous.online === online || (!online && previous.loaded)) && !(retry && previous.failed)) {
     return previous;
   }
   const lookup = { online, users: previous?.users || [], loaded: false, failed: false };
-  lookup.done = invoke('mention_candidates', { id: workspace.id, online }).then(users => {
+  lookup.done = invoke('mention_candidates', { id: workspace.id, online, refresh }).then(users => {
     lookup.users = users;
     lookup.loaded = true;
   }, error => {
@@ -57,23 +61,23 @@ installMentionSuggestions({
     return [workspace?.snapshot.author, ...(workspace?.threads?.comments || []).map(comment => comment.user?.login)]
       .filter(Boolean).map(login => ({ login }));
   },
-  repositoryUsers: () => lookupMentions(state.current, navigator.onLine),
+  repositoryUsers: () => lookupMentions(state.current, false),
 });
 const extraLabels = {
   history: 'PR commit history',
   context: 'Full file context',
-  threads: 'GitHub review threads',
+  threads: 'GitHub conversation',
   mentions: 'GitHub mention suggestions',
-  rust: 'Rust hints and dependencies',
+  rust: 'Rust hints',
   outline: 'AI outline and file teasers',
   checkpoint: 'Since my last review',
 };
 const extraDescriptions = {
   history: 'Compare any commit range offline.',
   context: 'Expand unchanged lines in the diff offline.',
-  threads: 'Read existing comments and draft replies offline.',
+  threads: 'Read PR comments, review summaries, and threads offline.',
   mentions: 'Find people by name or username when typing @ offline.',
-  rust: 'Hover over Rust code for types and docs offline.',
+  rust: 'Hover for types and docs or ⌘-click to jump to definitions offline.',
   outline: 'Read a PR summary and a short preview of each file offline.',
   checkpoint: 'View changes since your last review offline.',
 };
@@ -146,10 +150,12 @@ function threadChangesOnly(workspace) {
 function refreshControls() {
   const publish = find('publish');
   if (!publish || !state.current) return;
+  updateGeneralCommentComposer(state.current);
   const replies = (state.current.replies || []).filter(reply => reply.body.trim() || reply.marker);
   const unfinished = state.current.drafts.some(unfinishedDraft);
   const count = state.current.drafts.filter(draft => draft.ready !== false && draft.body.trim()).length
-    + replies.length + (state.current.thread_resolutions?.length || 0);
+    + replies.length + (state.current.thread_resolutions?.length || 0)
+    + (conversationState(state.current).draft.trim() ? 1 : 0);
   const review = state.current.review;
   const selfReview = reviewingOwnPull(state.current);
   const verdict = find('review-event');
@@ -157,7 +163,10 @@ function refreshControls() {
   verdict.title = selfReview ? 'Mäppchen selects Comment for your own PRs.' : '';
   const summary = Boolean(review?.body.trim());
   const resolutionsOnly = threadChangesOnly(state.current);
-  const needsSummary = !state.current.pending && !summary && !resolutionsOnly;
+  const generalOnly = Boolean(conversationState(state.current).draft.trim())
+    && !state.current.drafts.some(draft => draft.body.trim() || unfinishedDraft(draft))
+    && !replies.length && !state.current.thread_resolutions?.length;
+  const needsSummary = !state.current.pending && !summary && !resolutionsOnly && !generalOnly;
   const summaryHint = 'Add a review summary in Draft review.';
   const label = resolutionsOnly ? 'Publish review' : review?.event === 'APPROVE' ? 'Publish approval'
     : review?.event === 'REQUEST_CHANGES' ? 'Publish change request' : 'Publish review';
@@ -188,6 +197,7 @@ function refreshControls() {
       const retry = button('Retry draft save', 'text-button error-text', () => {
         if (state.saveErrors.has('review')) queueReview(state.current, state.current.completeSummary);
         if (state.saveErrors.has('review-done')) void queueReviewDone(state.current);
+      if (state.saveErrors.has(`general-comment:${state.current.id}`)) queueGeneralComment(state.current);
         for (const draft of state.current.drafts) {
           if (state.saveErrors.has(draft.id)) void queueDraft(draft);
         }
@@ -231,12 +241,17 @@ async function showLibrary() {
   if (revision === state.revision) render();
 }
 
-function activate(workspace) {
+function activate(workspace, { prepareRust = true } = {}) {
   diffSearch.reset();
   closeInlineThreads();
   state.revision++;
   state.view = 'review';
   state.current = workspace;
+  state.reviewTab = 'files';
+  state.overviewTop = 0;
+  state.diffTabPosition = null;
+  state.hiddenThreadPanels.clear();
+  state.threadExpanded.clear();
   workspace.review ??= { event: 'COMMENT', body: '' };
   workspace.viewed ??= [];
   state.banner = null;
@@ -245,7 +260,29 @@ function activate(workspace) {
   applyResume(workspace);
   state.attaching = null;
   state.lastLine = state.rangePick = null;
-  void prepareRustHints(workspace, false);
+  if (prepareRust) void prepareRustHints(workspace, false);
+  void updateOfflineIndicators(workspace);
+  if (workspace.resume?.comparison) void restoreComparison(workspace);
+}
+
+async function restoreComparison(workspace) {
+  const saved = workspace.resume.comparison;
+  const request = {};
+  state.comparisonRequest = request;
+  try {
+    const result = await invoke('load_comparison', {
+      id: workspace.id, base: saved.base, end: saved.end, allowDownload: false,
+    });
+    if (state.current !== workspace || state.comparisonRequest !== request) return;
+    showComparison({ ...result, mode: saved.mode, end: saved.end, mappings: new Map() }, saved.view);
+  } catch (error) {
+    if (state.current === workspace && state.comparisonRequest === request) {
+      state.banner = { text: `Could not restore the saved comparison. ${message(error)}`, tone: 'warning' };
+      render(true);
+    }
+  } finally {
+    if (state.comparisonRequest === request) clearComparisonRequest();
+  }
 }
 
 function libraryView() {
@@ -275,18 +312,26 @@ function libraryView() {
   extras.addEventListener('toggle', () => {
     if (extras.isConnected) state.downloadOptionsOpen = extras.open;
   });
-  extras.append(el('summary', '', 'Optional extras'));
+  const optionsSummary = el('summary', '', 'AI outline');
+  const selectedCount = el('span', 'download-option-count');
+  const updateCount = () => {
+    selectedCount.textContent = state.downloadOptions.size ? 'Generate during download' : 'Optional';
+  };
+  updateCount();
+  optionsSummary.append(selectedCount);
+  extras.append(optionsSummary);
   const options = el('div', 'download-checks');
   for (const key of downloadOptionKeys) {
     options.append(extraCheckbox(key, state.downloadOptions, state.loading, () => {
       localStorage.setItem('download-options', [...state.downloadOptions].join(','));
+      updateCount();
     }));
   }
   extras.append(options);
   form.append(fields, extras);
   form.addEventListener('submit', async event => {
     event.preventDefault();
-    const selected = new Set(state.downloadOptions);
+    const selected = new Set([...requiredDownloads, ...state.downloadOptions]);
     state.loading = true;
     state.libraryError = '';
     render();
@@ -294,7 +339,11 @@ function libraryView() {
       const workspace = await invoke('download', { url: state.url });
       activate(workspace);
       state.url = '';
-      if (selected.size) void downloadExtras(workspace, selected);
+      await downloadExtras(workspace, selected);
+      const error = state.extraDownloads.get(workspace.id)?.error;
+      state.banner = error
+        ? { text: `Download incomplete. Refresh PR to retry. ${error}`, tone: 'warning' }
+        : { text: 'PR ready for offline review.', tone: 'success' };
     } catch (error) {
       state.libraryError = message(error);
     } finally {
@@ -303,6 +352,7 @@ function libraryView() {
     }
   });
   hero.append(form);
+  hero.append(el('p', 'download-includes', 'Downloads include commit history, full file context, conversation, mention suggestions, and Rust hints for offline review.'));
   if (state.libraryError) {
     const error = el('p', 'notice error-text', state.libraryError);
     addNoticeDismissal(error, 'Dismiss download notice', () => {
@@ -460,33 +510,78 @@ async function openUrl(url) {
   }
 }
 
-function reviewHeader(workspace, descriptionOpen = false) {
+function reviewHeader(workspace) {
   const { snapshot, id } = workspace;
   const header = el('section', 'review-header');
+  const identity = el('div', 'review-identity');
   const heading = el('div', 'review-heading');
   const meta = el('div', 'meta');
-  const ready = snapshot.outline.length && snapshot.files.every(file => file.teaser !== null);
-  const status = state.extraDownloads.get(id)?.pending ? 'Preparing extras…' : ready ? 'Ready offline' : state.generating.has(id) ? 'Generating AI outline…' : 'Diff saved offline';
   const pr = snapshot.pull;
-  const github = button(`${pr.owner}/${pr.repo} #${pr.number} ↗`, 'text-button mono', () => openUrl(pullUrl(workspace)));
-  const offline = button(status, `status-pill offline-status${ready ? ' ready' : ''}`, showOfflineReadiness);
-  offline.setAttribute('aria-label', 'Offline readiness');
-  offline.title = 'Offline readiness';
-  meta.append(github, offline);
+  const title = el('div', 'review-title-row');
+  title.append(el('h1', '', snapshot.title), el('span', 'pr-number', `#${pr.number}`));
+  const github = button(`${pr.owner}/${pr.repo} ↗`, 'text-button', () => openUrl(pullUrl(workspace)));
+  meta.append(github);
+  if (snapshot.base_branch || snapshot.head_branch) {
+    const branches = el('span', 'pr-branches');
+    const branch = (name, label) => {
+      const chip = el('span', 'pr-branch mono', name);
+      chip.title = `${label}: ${name}`;
+      return chip;
+    };
+    if (snapshot.base_branch && snapshot.head_branch) {
+      const arrow = el('span', 'pr-branch-direction', '←');
+      arrow.setAttribute('aria-hidden', 'true');
+      branches.append(branch(snapshot.base_branch, 'Base branch'), arrow, branch(snapshot.head_branch, 'Source branch'));
+    } else if (snapshot.head_branch) {
+      branches.append('From', branch(snapshot.head_branch, 'Source branch'));
+    } else {
+      branches.append('Into', branch(snapshot.base_branch, 'Base branch'));
+    }
+    meta.append(branches);
+  }
   const totals = reviewFiles(workspace).reduce(([added, removed], file) => [added + file.additions, removed + file.deletions], [0, 0]);
   const changes = el('span', 'change-total');
   changes.append(el('span', '', `${totals[0] + totals[1]} changed lines`),
     el('span', 'insertions mono', `+${totals[0]}`), el('span', 'deletions mono', `−${totals[1]}`));
   meta.append(changes);
-  const refresh = button(state.refreshing ? 'Refreshing…' : 'Refresh PR', 'small-button', refreshReview);
-  refresh.disabled = state.busy || workspace.pending;
-  meta.append(refresh, button('Review threads', 'small-button', showReviewThreads));
-  if (workspace.pending && noticeDismissed(workspace, 'pending')) {
-    meta.append(button('Submission options', 'small-button', () => restoreNotice(workspace, 'pending')));
+  const refresh = button('', 'small-button review-refresh', refreshReview);
+  const refreshLabel = state.refreshing ? 'Refreshing PR…' : 'Refresh PR';
+  refresh.title = refreshLabel;
+  refresh.setAttribute('aria-label', refreshLabel);
+  refresh.disabled = state.busy || workspace.pending || state.extraDownloads.get(id)?.pending;
+  const refreshIcon = el('span', '', '↻');
+  refreshIcon.setAttribute('aria-hidden', 'true');
+  refresh.append(refreshIcon);
+  title.append(refresh);
+  const tree = button('', 'review-meta-button review-tree-toggle', () => {
+    selectReviewTab('files');
+    state.narrowTreeOpen = !state.narrowTreeOpen;
+    find('review-sidebar').parentElement.classList.toggle('tree-open', state.narrowTreeOpen);
+    updateTreeToggle();
+  });
+  tree.setAttribute('aria-controls', 'review-sidebar');
+  function updateTreeToggle() {
+    tree.textContent = state.narrowTreeOpen ? 'Hide file tree' : 'Show file tree';
+    tree.setAttribute('aria-expanded', String(Boolean(state.narrowTreeOpen)));
   }
-  if (noticeDismissed(workspace, 'older') && earlierDrafts(workspace).length) {
-    meta.append(button('Show earlier drafts', 'small-button', () => restoreNotice(workspace, 'older')));
+  updateTreeToggle();
+  const offline = button('', 'small-button review-offline-button', showOfflineReadiness);
+  offline.id = 'review-offline-options';
+  offline.setAttribute('aria-label', 'Offline options');
+  for (const [key, symbol] of [['rust','R'], ['context','≡'], ['history','⑂'], ['threads','☏'], ['mentions','@'], ['outline','✦']]) {
+    const report = state.offlineReports?.get(id);
+    const available = key === 'rust' ? report?.rust === 'dependencies'
+      : key === 'context' ? report && !report.missing_context.length
+      : key === 'history' ? report?.history?.ranges_ready
+      : key === 'threads' ? threadsMatchRevision(workspace) && conversationState(workspace).feed.complete
+      : key === 'mentions' ? report?.mentions_cached : Boolean(snapshot.outline.length);
+    const icon = el('span', `offline-feature-icon${available ? ' available' : ''}`, symbol);
+    icon.title = `${extraLabels[key]} — ${available ? 'available offline' : 'not prepared'}`;
+    offline.append(icon);
   }
+
+  offline.setAttribute('aria-haspopup', 'dialog');
+  if (state.extraDownloads.get(id)?.pending) offline.append(el('span', 'offline-preparing', 'Preparing…'));
   const doneLabel = el('label', 'check-label review-done-label');
   const done = el('input');
   done.type = 'checkbox';
@@ -499,32 +594,20 @@ function reviewHeader(workspace, descriptionOpen = false) {
     void flushWrites();
   });
   doneLabel.append(done, document.createTextNode('Review done'));
-  meta.append(doneLabel);
   const missing = reviewFiles(workspace).filter(file => !file.hunks.length && (file.additions || file.deletions)).length;
   if (missing) {
     const coverage = el('span', 'caution-pill', `${missing} without text diff`);
     coverage.title = 'GitHub omitted these patches or returned incomplete text.';
     meta.append(coverage);
   }
-  const title = el('div', 'review-title-row');
-  title.append(el('h1', '', snapshot.title));
-  if (snapshot.description?.trim()) {
-    const description = button('Description', 'description-toggle', () => {
-      const panel = find('pr-description');
-      panel.hidden = !panel.hidden;
-      description.setAttribute('aria-expanded', String(!panel.hidden));
-      updateDescription(panel, snapshot.description);
-    });
-    description.id = 'pr-description-toggle';
-    description.setAttribute('aria-label', 'PR description');
-    description.setAttribute('aria-controls', 'pr-description');
-    description.setAttribute('aria-expanded', String(descriptionOpen));
-    const chevron = el('span', 'chevron');
-    chevron.setAttribute('aria-hidden', 'true');
-    description.append(chevron);
-    title.append(description);
+  meta.append(tree);
+  if (workspace.pending && noticeDismissed(workspace, 'pending')) {
+    meta.append(button('Submission options', 'review-meta-button', () => restoreNotice(workspace, 'pending')));
   }
-  heading.append(meta, title);
+  if (noticeDismissed(workspace, 'older') && earlierDrafts(workspace).length) {
+    meta.append(button('Show earlier drafts', 'review-meta-button', () => restoreNotice(workspace, 'older')));
+  }
+  heading.append(title, meta);
   const actions = el('div', 'review-actions');
   const publish = button('', 'primary', () => publishReview());
   publish.id = 'publish';
@@ -533,12 +616,15 @@ function reviewHeader(workspace, descriptionOpen = false) {
   publish.append(publishLabel);
   const saved = el('span', 'muted small');
   saved.id = 'save-status';
+  const status = el('div', 'review-action-status');
+  status.append(doneLabel, saved);
   const buttons = el('div', 'review-buttons');
   const options = button('Draft review', 'small-button', showReviewDraft);
   options.disabled = state.busy || workspace.pending;
-  buttons.append(options, publish);
-  actions.append(buttons, saved);
-  header.append(heading, actions);
+  buttons.append(offline, options, publish);
+  actions.append(buttons, status);
+  identity.append(heading, actions);
+  header.append(identity);
   return header;
 }
 
@@ -695,10 +781,14 @@ function reviewBanner(workspace) {
 }
 
 function outlineView(workspace) {
-  const outline = el('section', 'outline');
-  const title = el('div', 'outline-title');
-  title.append(el('span', 'spark', '✦'), el('h2', '', 'AI outline'));
+  const outline = el('details', 'outline');
+  outline.open = Boolean(state.outlineOpen);
+  const title = el('summary', 'outline-title');
+  title.append(el('span', 'chevron'), el('span', 'spark', '✦'), el('span', '', 'AI outline'));
   outline.append(title);
+  outline.addEventListener('toggle', () => {
+    if (outline.isConnected) state.outlineOpen = outline.open;
+  });
   if (workspace.snapshot.outline.length) {
     const list = el('ul');
     for (const point of workspace.snapshot.outline) list.append(el('li', '', point));
@@ -870,6 +960,7 @@ function scrollToDiffElement(element, smooth = true) {
 }
 
 function openDiffFile(index) {
+  selectReviewTab('files');
   const file = reviewFiles(state.current)[index];
   if (!file) return;
   const nav = find('file-nav');
@@ -933,8 +1024,11 @@ function revealDiffMatch(match) {
   const section = openDiffFile(match.index);
   const scroll = find('diff-scroll');
   if (!section || !scroll) return null;
-  scroll.diffWindow?.mountLine(section, match.side, match.number);
-  const cell = section.querySelector(`[data-diff-line="${CSS.escape(match.key)}"]`);
+  const beforeContext = state.diffMode === 'unified' && match.side === 'LEFT'
+    && reviewFiles(state.current)[match.index].hunks.map(hunk => hunk.lines.find(line => line.old === match.number && line.new != null)).find(Boolean);
+  scroll.diffWindow?.mountLine(section, beforeContext ? 'RIGHT' : match.side, beforeContext?.new ?? match.number);
+  const key = CSS.escape(match.key);
+  const cell = section.querySelector(`[data-diff-line="${key}"], [data-before-context="${key}"]`);
   if (!cell) return null;
   const top = offsetInScroll(cell, scroll) - scroll.scrollTop;
   const header = section.querySelector('.diff-file-head').offsetHeight + 8;
@@ -1275,6 +1369,7 @@ function createHunk(file, hunk, hunkIndex, drafts, split, window) {
         }
       }
       group.append(content);
+      for (const marker of group.querySelectorAll('.line-thread-marker')) ensureInlineThreadPanel(marker);
     }
 
     const bounds = {};
@@ -1466,7 +1561,7 @@ async function expandContext(file, index, direction, action) {
   action.setAttribute('aria-busy', 'true');
   try {
     if (!cache.lines) {
-      cache.request ||= invoke('expand_file_context', { id: workspace.id, path: file.path, allowDownload: navigator.onLine });
+      cache.request ||= invoke('expand_file_context', { id: workspace.id, path: file.path, allowDownload: false });
       const source = await cache.request;
       cache.lines = source.replace(/\r\n/g, '\n').replace(/\n$/, '').split('\n');
     }
@@ -1527,7 +1622,7 @@ function fileSection(workspace, file, index, drafts, split, window) {
     placeDraft({ path: file.path, side: 'RIGHT', line: 0 }, attaching?.id);
   });
   comment.disabled = workspace.pending || state.busy;
-  const fileThreads = button('', 'file-thread-marker', () => toggleFileThreads(section, fileThreads));
+  const fileThreads = button('', 'file-thread-marker', () => toggleThreadPanel(fileThreads));
   fileThreads.dataset.fileThreadPath = file.path;
   fileThreads.append(el('span', 'comment-symbol'), el('span', 'file-thread-count'));
   fileThreads.firstChild.setAttribute('aria-hidden', 'true');
@@ -1535,13 +1630,15 @@ function fileSection(workspace, file, index, drafts, split, window) {
   updateFileThreadMarker(fileThreads, workspace);
   head.append(stats, fileThreads, comment, mark);
   section.append(head, fileContent(file, index, drafts, split, collapsed, window));
+  if (!fileThreads.hidden) ensureInlineThreadPanel(fileThreads);
   return section;
 }
 
-function showComparison(comparison) {
+function showComparison(comparison, resume) {
   if (!state.comparison && comparison) {
-    void saveReadingPosition();
+    if (!resume) void saveReadingPosition();
     const { collapsedFiles, closedDirectories, horizontalOffsets, selectedFile } = state;
+    if (!resume) rememberFullViewPosition();
     state.fullView = { collapsedFiles, closedDirectories, horizontalOffsets, selectedFile };
   }
   state.comparison = comparison;
@@ -1554,9 +1651,24 @@ function showComparison(comparison) {
     Object.assign(state, state.fullView);
     state.fullView = null;
   }
+  if (resume) applyResume(state.current, resume);
   state.attaching = state.rangePick = state.lastLine = null;
   diffSearch.reset();
   render(true, { diff: true, tree: true, comparison: true });
+  if (resume) restoreDiffPosition(find('diff-scroll'), resume.position);
+  scheduleReadingPosition();
+}
+
+function rememberFullViewPosition() {
+  const workspace = state.current;
+  workspace.resume = {
+    comparison: workspace.resume?.comparison ?? null,
+    position: captureDiffPosition(find('diff-scroll')),
+    diffMode: state.diffMode, splitWidth: state.splitWidth,
+    collapsedFiles: Object.fromEntries(state.collapsedFiles),
+    closedDirectories: [...state.closedDirectories],
+    horizontalOffsets: { ...state.horizontalOffsets },
+  };
 }
 
 async function loadComparison(workspace, base, mode, end = null) {
@@ -1564,7 +1676,7 @@ async function loadComparison(workspace, base, mode, end = null) {
   state.comparisonRequest = request;
   find('diff-scope').disabled = true;
   try {
-    const result = await invoke('load_comparison', { id: workspace.id, base, end, allowDownload: navigator.onLine });
+    const result = await invoke('load_comparison', { id: workspace.id, base, end, allowDownload: false });
     if (state.current !== workspace || state.comparisonRequest !== request) return false;
     if (end) {
       workspace.cached_ranges ??= [];
@@ -1585,6 +1697,7 @@ function clearComparisonRequest() {
   state.comparisonRequest = null;
   const trigger = find('diff-scope');
   if (trigger) trigger.disabled = false;
+  if (state.comparison) scheduleReadingPosition();
 }
 
 function scopeButton(workspace) {
@@ -1608,7 +1721,7 @@ const comparisonCommitRequests = new Map();
 function getComparisonCommits(workspace) {
   const { id } = workspace;
   if (!comparisonCommitRequests.has(id)) {
-    const request = invoke('comparison_commits', { id, allowDownload: navigator.onLine })
+    const request = invoke('comparison_commits', { id, allowDownload: false })
       .finally(() => comparisonCommitRequests.delete(id));
     comparisonCommitRequests.set(id, request);
   }
@@ -1631,11 +1744,12 @@ function showBasePicker(workspace) {
   const cached = workspace.cached_comparisons || [];
   const ranges = workspace.cached_ranges || [];
   const checkpoint = workspace.last_reviewed_head;
-  const fallback = new Set([...cached, ...ranges.map(range => range.base), ...(workspace.comparison_bases || [])]);
   const current = state.comparison;
   let selected = current?.mode === 'custom' ? current.base : current?.mode || 'full';
   let commits = [];
   let rangesReady = false;
+  let rangeAnchor = null;
+  let rangeEnd = current?.end || head;
 
   const row = (value, subject, sha = '', unavailable = '') => {
     const label = el('label', 'base-choice');
@@ -1651,17 +1765,63 @@ function showBasePicker(workspace) {
     const title = el('span', 'base-choice-subject', subject || sha.slice(0, 7));
     title.title = unavailable || subject;
     label.append(radio, check, title);
+    if (sha) {
+      for (const [matches, kind, text] of [
+        [sha === head, 'head', 'HEAD'],
+        [sha === workspace.snapshot.base, 'base', 'Base'],
+        [sha === checkpoint, 'review', 'Last review'],
+      ]) {
+        if (matches) label.append(el('span', `commit-role commit-role-${kind}`, text));
+      }
+      label.addEventListener('mousedown', event => {
+        if (event.shiftKey) event.preventDefault();
+      });
+      label.addEventListener('click', event => {
+        event.preventDefault();
+        if (radio.disabled) return;
+        const index = commits.findIndex(commit => commit.sha === value);
+        if (event.shiftKey && rangesReady && rangeAnchor !== null && index >= 0) {
+          const older = Math.max(index, rangeAnchor);
+          const newer = Math.min(index, rangeAnchor);
+          selected = commits[older].sha;
+          rangeEnd = commits[newer].sha;
+        } else {
+          rangeAnchor = index;
+          selected = value;
+          rangeEnd = head;
+        }
+        input.value = '';
+        renderCommits();
+        renderModes();
+        renderEnds(rangeEnd);
+        status.textContent = `${selected.slice(0,7)} ← ${rangeEnd.slice(0,7)}`;
+      });
+      const from = commits.findIndex(commit => commit.sha === selected);
+      const to = commits.findIndex(commit => commit.sha === rangeEnd);
+      const inRange = !input.value.trim() && (selected === 'full' && commits.some(commit => commit.sha === value)
+        || selected === 'since' && checkpoint && commits.findIndex(commit => commit.sha === checkpoint) >= 0
+          && indexInRange(value, commits.findIndex(commit => commit.sha === checkpoint), commits.findIndex(commit => commit.sha === head))
+        || from >= 0 && indexInRange(value, from, to));
+      label.classList.toggle('in-range', Boolean(inRange));
+    }
     if (subject && sha) label.append(el('span', 'base-choice-sha mono', sha.slice(0, 7)));
     return label;
   };
+  const indexInRange = (sha, from, to) => {
+    const index = commits.findIndex(commit => commit.sha === sha);
+    return index >= (to < 0 ? 0 : to) && index <= from;
+  };
 
-  const needsDownload = 'Download a comparison for this base while online or use PR commit history in Offline readiness.';
+  const needsDownload = 'Refresh PR to download the commit history needed for this comparison.';
   const downloadedBase = base => rangesReady && commits.some(({ sha }) => sha.startsWith(base));
   const renderModes = () => {
     const focused = modes.contains(document.activeElement) ? document.activeElement.value : null;
     const sinceUnavailable = !checkpoint ? 'Complete a review on an earlier revision first.'
-      : !navigator.onLine && !cached.includes(checkpoint) && !downloadedBase(checkpoint) ? needsDownload : '';
-    const rows = [row('full', 'Full PR'), row('since', 'Since my last review', '', sinceUnavailable)];
+      : !cached.includes(checkpoint) && !downloadedBase(checkpoint) ? needsDownload : '';
+    const rows = [
+      row('full', `Full PR · Base ${workspace.snapshot.base.slice(0,7)} ← HEAD ${head.slice(0,7)}`),
+      row('since', `Since my last review${checkpoint ? ` · ${checkpoint.slice(0,7)} ← HEAD` : ''}`, '', sinceUnavailable),
+    ];
     modes.replaceChildren(...rows);
     if (focused) rows.find(label => label.firstChild.value === focused)?.firstChild.focus({ preventScroll: true });
   };
@@ -1669,9 +1829,8 @@ function showBasePicker(workspace) {
     const active = choices.contains(document.activeElement) ? document.activeElement.value : null;
     const scroll = choices.scrollTop;
     const subjects = new Map(commits.map(({ sha, subject }) => [sha, subject]));
-    for (const sha of fallback) if (!subjects.has(sha)) subjects.set(sha, '');
     const rows = [...subjects].map(([sha, subject]) => row(
-      sha, subject, sha, !navigator.onLine && !cached.includes(sha) && !downloadedBase(sha) && !ranges.some(range => range.base === sha)
+      sha, subject, sha, sha !== head && !cached.includes(sha) && !downloadedBase(sha) && !ranges.some(range => range.base === sha)
         ? needsDownload : '',
     ));
     choices.replaceChildren(...rows);
@@ -1698,7 +1857,7 @@ function showBasePicker(workspace) {
     const options = [...candidates].map(([sha, title]) => {
       const option = el('option', '', title);
       option.value = sha;
-      option.disabled = Boolean(base && (sha.startsWith(base) || (!navigator.onLine && !fromHistory && !(
+      option.disabled = Boolean(base && (sha.startsWith(base) || (!fromHistory && !(
         sha === head ? cached.some(item => item.startsWith(base)) : ranges.some(range => range.end === sha && range.base.startsWith(base))
       ))));
       return option;
@@ -1709,7 +1868,7 @@ function showBasePicker(workspace) {
     endSelect.disabled = !base || !endSelect.value;
     submit.disabled = selection.disabled || Boolean(base && !endSelect.value);
     if (base && !endSelect.value && !selection.disabled) {
-      status.textContent = navigator.onLine ? 'Choose a base before the end commit.' : 'No comparison for this base is cached.';
+      status.textContent = 'This comparison is unavailable locally. Refresh PR to complete the download.';
     }
   };
 
@@ -1729,6 +1888,9 @@ function showBasePicker(workspace) {
     input.value = '';
     status.textContent = '';
     setManual(false);
+    rangeAnchor = null;
+    rangeEnd = head;
+    renderCommits();
     renderEnds();
   };
   manual.onclick = () => {
@@ -1788,7 +1950,8 @@ function showBasePicker(workspace) {
   void getComparisonCommits(workspace).then(history => {
     if (!dialog.open || form.onchange !== updateSelection) return;
     const end = endSelect.value || current?.end || head;
-    commits = history.commits;
+    const seen = new Set();
+    commits = history.commits.filter(commit => !seen.has(commit.sha) && seen.add(commit.sha));
     rangesReady = history.ranges_ready;
     if (!selection.disabled) status.textContent = '';
     renderModes();
@@ -1920,10 +2083,175 @@ function groupDrafts(workspace) {
 }
 
 function updateDescription(slot, description = '') {
-  if (!description.trim()) slot.hidden = true;
-  if (slot.hidden || description === slot.source) return;
+  if (description === slot.source) return;
   slot.source = description;
-  slot.replaceChildren(renderMarkdown(description));
+  slot.replaceChildren(description.trim() ? renderMarkdown(description) : el('p', 'muted', 'No description provided.'));
+}
+
+function reviewTabs() {
+  const tabs = el('div', 'review-tabs');
+  tabs.setAttribute('role', 'tablist');
+  tabs.setAttribute('aria-label', 'Pull request views');
+  for (const [tab, title] of [['overview', 'Overview'], ['files', 'Files changed']]) {
+    const item = button(title, 'review-tab', () => selectReviewTab(tab));
+    item.id = `review-tab-${tab}`;
+    item.setAttribute('role', 'tab');
+    item.setAttribute('aria-controls', `review-${tab}`);
+    item.addEventListener('keydown', event => {
+      if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+      event.preventDefault();
+      const target = event.key === 'Home' ? 'overview' : event.key === 'End' ? 'files'
+        : tab === 'overview' ? 'files' : 'overview';
+      selectReviewTab(target);
+      find(`review-tab-${target}`).focus();
+    });
+    tabs.append(item);
+  }
+  return tabs;
+}
+
+function updateReviewTabs() {
+  for (const tab of ['overview', 'files']) {
+    const selected = state.reviewTab === tab;
+    const trigger = find(`review-tab-${tab}`);
+    trigger.setAttribute('aria-selected', String(selected));
+    trigger.tabIndex = selected ? 0 : -1;
+    find(`review-${tab}`).hidden = !selected;
+  }
+}
+
+function selectReviewTab(tab) {
+  if (state.reviewTab === tab) return;
+  const overview = find('review-overview');
+  if (tab === 'overview') {
+    state.diffTabPosition = captureDiffPosition(find('diff-scroll'));
+    void saveReadingPosition();
+  } else {
+    state.overviewTop = overview.scrollTop;
+  }
+  state.reviewTab = tab;
+  updateReviewTabs();
+  if (tab === 'overview') {
+    drawReviewThreads();
+    overview.scrollTop = state.overviewTop;
+  } else {
+    redrawInlineThreadPanels();
+    restoreDiffPosition(find('diff-scroll'), state.diffTabPosition ?? state.current.resume?.position);
+  }
+}
+
+function overviewView() {
+  const overview = el('section', 'review-overview');
+  overview.id = 'review-overview';
+  overview.setAttribute('role', 'tabpanel');
+  overview.setAttribute('aria-labelledby', 'review-tab-overview');
+  const description = el('section', 'overview-card');
+  const content = el('div');
+  content.id = 'pr-description';
+  updateDescription(content, state.current.snapshot.description);
+  description.classList.add('overview-description');
+  description.append(el('h2', '', 'Description'), content);
+  const threads = el('section', 'overview-conversation');
+  const header = el('div', 'overview-thread-header');
+  const sync = button('Refresh conversation', 'small-button', () => void syncDiscussion(state.current));
+  sync.id = 'sync-review-threads';
+  const heading = el('div', 'overview-conversation-heading');
+  heading.append(el('h2', '', 'Conversation'), el('span', 'muted small', 'Newest first'));
+  header.append(heading, sync);
+  const status = el('p', 'muted small');
+  status.id = 'review-threads-status';
+  status.setAttribute('role', 'status');
+  const list = el('div');
+  list.id = 'review-thread-list';
+  threads.append(header, status, generalCommentComposer(), list);
+  const column = el('div', 'overview-column');
+  column.append(description, threads);
+  overview.append(column);
+  return overview;
+}
+
+function conversationState(workspace) {
+  return workspace.conversation ??= { feed: { comments: [], reviews: [], complete: false }, draft: '' };
+}
+
+function generalCommentComposer() {
+  const form = el('form', 'overview-composer');
+  const label = el('label', '', 'Add a general comment');
+  label.htmlFor = 'general-comment';
+  const input = el('textarea', 'comment-input');
+  input.id = 'general-comment';
+  input.rows = 3;
+  input.maxLength = 65_400;
+  input.placeholder = 'Write a comment…';
+  input.setAttribute('aria-describedby', 'general-comment-status');
+  input.value = conversationState(state.current).draft;
+  const feedback = el('p', 'muted small');
+  feedback.id = 'general-comment-status';
+  feedback.setAttribute('role', 'status');
+  const post = el('button', 'primary', 'Post comment');
+  post.type = 'submit';
+  post.id = 'post-general-comment';
+  const footer = el('div', 'overview-composer-footer');
+  footer.append(feedback, post);
+  form.append(label, input, footer);
+  input.addEventListener('input', () => {
+    const workspace = state.current;
+    conversationState(workspace).draft = input.value;
+    queueGeneralComment(workspace);
+    updateGeneralCommentComposer(workspace);
+  });
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    void postGeneralComment(state.current);
+  });
+  return form;
+}
+
+function updateGeneralCommentComposer(workspace) {
+  const input = find('general-comment');
+  if (!input) return;
+  const draft = conversationState(workspace).draft;
+  const posting = state.generalCommentPosts.has(workspace.id);
+  const post = find('post-general-comment');
+  const status = find('general-comment-status');
+  const error = workspace.generalCommentError || state.saveErrors.get(`general-comment:${workspace.id}`);
+  if (input.value !== draft) input.value = draft;
+  input.readOnly = posting || state.busy;
+  post.disabled = input.readOnly || !navigator.onLine || !draft.trim();
+  post.textContent = posting ? 'Posting…' : 'Post comment';
+  status.classList.toggle('error-text', Boolean(error));
+  status.textContent = error || (navigator.onLine ? 'Markdown supported' : 'You can draft offline. Connect to post.');
+}
+
+function queueGeneralComment(workspace) {
+  return queueWrite(`general-comment:${workspace.id}`, 'save_general_comment',
+    { id: workspace.id, body: conversationState(workspace).draft });
+}
+
+async function postGeneralComment(workspace) {
+  const { id } = workspace;
+  if (state.busy || state.generalCommentPosts.has(id) || !navigator.onLine || !conversationState(workspace).draft.trim()) return;
+  state.generalCommentPosts.add(id);
+  workspace.generalCommentError = '';
+  updateGeneralCommentComposer(workspace);
+  try {
+    queueGeneralComment(workspace);
+    await flushWrites();
+    const saveError = state.saveErrors.get(`general-comment:${id}`);
+    if (saveError) throw new Error(saveError);
+    const conversation = await invoke('publish_general_comment', { id });
+    workspace.conversation = conversation;
+    if (state.current?.id === id) {
+      state.current.conversation = conversation;
+      announce('Comment posted to GitHub.');
+      drawReviewThreads();
+    }
+  } catch (error) {
+    workspace.generalCommentError = message(error);
+  } finally {
+    state.generalCommentPosts.delete(id);
+    if (state.current?.id === id) updateGeneralCommentComposer(state.current);
+  }
 }
 
 function reviewView() {
@@ -1931,14 +2259,14 @@ function reviewView() {
   const page = el('div', 'review');
   page.dataset.snapshot = workspace.id;
   const sidebar = el('div', 'sidebar');
-  sidebar.append(outlineView(workspace), fileNav(workspace));
-  const body = el('div', 'review-body');
+  sidebar.id = 'review-sidebar';
+  sidebar.append(fileNav(workspace), outlineView(workspace));
+  const body = el('div', state.narrowTreeOpen ? 'review-body tree-open' : 'review-body');
+  body.id = 'review-files';
+  body.setAttribute('role', 'tabpanel');
+  body.setAttribute('aria-labelledby', 'review-tab-files');
   body.append(sidebar, diffView(workspace));
-  const description = el('section', 'pr-description');
-  description.id = 'pr-description';
-  description.setAttribute('aria-labelledby', 'pr-description-toggle');
-  description.hidden = true;
-  page.append(reviewHeader(workspace), description, reviewBanner(workspace), body);
+  page.append(reviewHeader(workspace), reviewTabs(), reviewBanner(workspace), overviewView(), body);
   return page;
 }
 
@@ -1989,19 +2317,19 @@ function restoreDiffPosition(scroll, position) {
   scroll.scrollTop = file ? offsetInScroll(file, scroll) + position.fileOffset : position.top;
 }
 
-function applyResume(workspace) {
-  const resume = workspace.resume;
-  state.diffMode = resume?.diffMode || localStorage.getItem('diff-mode') || 'split';
+function applyResume(workspace, resume = workspace.resume) {
+  state.diffMode = resume?.diffMode || localStorage.getItem('diff-mode')
+    || (matchMedia('(max-width: 880px)').matches ? 'unified' : 'split');
   state.splitWidth = resume?.splitWidth || Number(localStorage.getItem('split-width')) || 50;
   state.collapsedFiles = new Map(Object.entries(resume?.collapsedFiles || {}));
   state.closedDirectories = new Set(resume?.closedDirectories);
   state.contextFiles = new Map();
   state.horizontalOffsets = { ...resume?.horizontalOffsets };
-  state.selectedFile = Math.max(0, workspace.snapshot.files.findIndex(file => file.path === resume?.position?.path));
+  state.selectedFile = Math.max(0, reviewFiles(workspace).findIndex(file => file.path === resume?.position?.path));
 }
 
 function scheduleReadingPosition() {
-  if (state.view !== 'review' || state.comparison || state.resumeTimer != null) return;
+  if (state.view !== 'review' || state.comparisonRequest || state.resumeTimer != null) return;
   state.resumeTimer = setTimeout(saveReadingPosition, 200);
 }
 
@@ -2009,15 +2337,20 @@ async function saveReadingPosition() {
   clearTimeout(state.resumeTimer);
   state.resumeTimer = null;
   const workspace = state.current;
-  if (state.comparison) return;
+  if (state.comparisonRequest || state.reviewTab !== 'files') return;
   const position = captureDiffPosition(find('diff-scroll'));
   if (state.view !== 'review' || !workspace || !position) return;
-  const resume = {
+  const view = {
+    comparison: null,
     position, diffMode: state.diffMode, splitWidth: state.splitWidth,
     collapsedFiles: Object.fromEntries(state.collapsedFiles),
     closedDirectories: [...state.closedDirectories],
     horizontalOffsets: { ...state.horizontalOffsets },
   };
+  const resume = state.comparison ? {
+    ...workspace.resume,
+    comparison: { base: state.comparison.base, end: state.comparison.end, mode: state.comparison.mode, view },
+  } : view;
   workspace.resume = resume;
   state.pendingResume = { id: workspace.id, resume };
   if (!state.writingResume) {
@@ -2057,7 +2390,13 @@ function render(keepFocus = false, updates = {}) {
     find('diff-scroll')?.diffWindow?.disconnect();
     screen.replaceChildren(home ? libraryView() : reviewView());
     if (!home) {
-      restoreDiffPosition(find('diff-scroll'), state.current.resume?.position);
+      updateReviewTabs();
+      if (state.reviewTab === 'files') restoreDiffPosition(find('diff-scroll'),
+        state.comparison ? state.current.resume?.comparison?.view?.position : state.current.resume?.position);
+      else {
+        drawReviewThreads();
+        find('review-overview').scrollTop = state.overviewTop;
+      }
       selectFile(state.selectedFile);
       refreshControls();
     }
@@ -2065,15 +2404,16 @@ function render(keepFocus = false, updates = {}) {
   }
 
   const oldScroll = find('diff-scroll');
+  const filesVisible = state.reviewTab === 'files';
   const position = updates.comparison ? (state.comparison ? { top: 0 } : state.current.resume?.position)
-    : updates.diff || updates.paths?.length ? captureDiffPosition(oldScroll) : null;
+    : filesVisible && (updates.diff || updates.paths?.length) ? captureDiffPosition(oldScroll) : null;
   const active = document.activeElement;
   const focused = active?.dataset.draft;
   const selection = focused ? [active.selectionStart, active.selectionEnd] : [];
   const description = find('pr-description');
   updateDescription(description, state.current.snapshot.description);
-  page.querySelector('.review-header').replaceWith(reviewHeader(state.current, !description.hidden));
-  if (active?.id === 'pr-description-toggle') find('pr-description-toggle')?.focus({ preventScroll: true });
+  page.querySelector('.review-header').replaceWith(reviewHeader(state.current));
+  if (!filesVisible) drawReviewThreads();
   page.querySelector('.banners').replaceWith(reviewBanner(state.current));
   page.querySelector('.outline').replaceWith(outlineView(state.current));
   if (updates.tree) {
@@ -2103,7 +2443,7 @@ function render(keepFocus = false, updates = {}) {
     }
   }
   const scroll = find('diff-scroll');
-  restoreDiffPosition(scroll, position);
+  if (filesVisible) restoreDiffPosition(scroll, position);
   if (updates.paths?.length) scroll.measureHorizontal?.();
   refreshRangeMarker(scroll);
   if (focused && !active.isConnected && !find('confirmation').open) {
@@ -2550,7 +2890,8 @@ async function publishReview(unlock = false) {
 }
 
 async function refreshReview() {
-  if (state.busy || state.current?.pending) return;
+  if (state.busy || state.current?.pending || state.extraDownloads.get(state.current?.id)?.pending
+      || state.generalCommentPosts.has(state.current?.id)) return;
   if (!navigator.onLine) {
     state.banner = { text: 'Connect to GitHub to refresh this PR.', tone: 'warning' };
     render(true);
@@ -2564,19 +2905,24 @@ async function refreshReview() {
     await saveReadingPosition();
     await flushWrites();
     if (state.saveErrors.size) throw new Error('Retry the draft save before refreshing.');
-    const workspace = await invoke('refresh_download', { id });
+    const { workspace, extras } = await invoke('refresh_download', { id });
     let text;
     if (workspace.id === id) {
       state.current = workspace;
       text = 'The downloaded diff is up to date.';
     } else {
-      activate(workspace);
+      const tab = state.reviewTab;
+      const overviewTop = find('review-overview').scrollTop;
+      activate(workspace, { prepareRust: !extras.rust });
+      if (tab === 'overview') {
+        state.reviewTab = tab;
+        state.overviewTop = overviewTop;
+      }
       text = 'Downloaded the latest revision.';
+      render(false, { diff: true, tree: true });
     }
-    const threadsRefreshed = !workspace.threads || await syncReviewThreads(workspace);
-    state.banner = threadsRefreshed
-      ? { text, tone: 'success' }
-      : { text: `${text} Could not refresh review threads. ${state.threadErrors.get(workspace.id) || 'Connect to GitHub to try again.'}`, tone: 'warning' };
+    const errors = await refreshDownloadedExtras(workspace, extras);
+    state.banner = { text: [text, ...errors].join(' '), tone: errors.length ? 'warning' : 'success' };
   } catch (error) {
     state.banner = { text: message(error), tone: 'error' };
   } finally {
@@ -2585,8 +2931,14 @@ async function refreshReview() {
   }
 }
 
-const threadsDialog = find('review-threads');
+async function refreshDownloadedExtras(workspace) {
+  await downloadExtras(workspace, new Set(requiredDownloads));
+  const error = state.extraDownloads.get(workspace.id)?.error;
+  return error ? [error] : [];
+}
+
 const threadIndexes = new WeakMap();
+const inlineThreadPanels = new WeakMap();
 const emptyThreads = { groups: new Map(), anchors: new Map(), fileAnchors: new Map(), paths: new Map(), byFile: new Map() };
 
 function threadsMatchRevision(workspace) {
@@ -2640,12 +2992,13 @@ function updateThreadMarker(cell, workspace, split) {
   const ids = threadsAt(cell, workspace, split);
   let mark = sign.querySelector('button');
   if (!ids.length) {
+    inlineThreadPanels.get(mark)?.element.remove();
     mark?.remove();
     sign.setAttribute('aria-hidden', 'true');
     return;
   }
   if (!mark) {
-    mark = button('', 'line-thread-marker', () => toggleInlineThreads(cell, mark));
+    mark = button('', 'line-thread-marker', () => toggleThreadPanel(mark));
     mark.append(el('span', 'comment-symbol'));
     mark.firstChild.setAttribute('aria-hidden', 'true');
     mark.setAttribute('aria-expanded', 'false');
@@ -2670,6 +3023,10 @@ function updateFileThreadMarker(marker, workspace) {
   marker.title = `${count} file review thread${count === 1 ? '' : 's'}`;
   marker.lastChild.textContent = count;
   marker.lastChild.setAttribute('aria-hidden', 'true');
+  if (!count) {
+    inlineThreadPanels.get(marker)?.element.remove();
+    inlineThreadPanels.delete(marker);
+  }
 }
 
 function refreshThreadMarkers(workspace) {
@@ -2678,9 +3035,12 @@ function refreshThreadMarkers(workspace) {
   const scroll = find('diff-scroll');
   for (const cell of scroll?.querySelectorAll('[data-diff-line]') || []) {
     updateThreadMarker(cell, workspace, state.diffMode === 'split');
+    const marker = cell.querySelector('.line-thread-marker');
+    if (marker) ensureInlineThreadPanel(marker);
   }
   for (const marker of scroll?.querySelectorAll('.file-thread-marker') || []) {
     updateFileThreadMarker(marker, workspace);
+    if (!marker.hidden) ensureInlineThreadPanel(marker);
   }
 }
 
@@ -2688,49 +3048,53 @@ function closeInlineThreads(restoreFocus = false) {
   const panel = state.inlineThreads;
   if (!panel) return;
   state.inlineThreads = null;
+  if (restoreFocus) setInlineThreadPanelOpen(panel, false, true);
+}
+
+function setInlineThreadPanelOpen(panel, open, restoreFocus = false) {
+  if (panel.element.hidden === !open) return;
   const scroll = panel.group.closest('.diff-scroll');
-  const bounds = panel.element.getBoundingClientRect();
-  const above = scroll && bounds.bottom <= scroll.getBoundingClientRect().top;
-  panel.element.remove();
-  panel.marker.setAttribute('aria-expanded', 'false');
-  panel.marker.removeAttribute('aria-controls');
-  delete panel.group.dataset.threadOpen;
-  if (above) scroll.scrollTop -= bounds.height;
-  if (restoreFocus && panel.marker.isConnected) panel.marker.focus({ preventScroll: true });
-  if (!panel.filePath) scroll?.diffWindow?.release(panel.group);
-}
-
-function toggleInlineThreads(cell, marker) {
-  const group = cell.closest('.diff-row-group');
-  const row = cell.closest('.diff-row');
-  const side = cell.classList.contains('left-side') ? 'left-side' : 'right-side';
-  toggleThreadPanel(marker, group, row, `inline-review-threads ${side}`, { cell });
-}
-
-function toggleFileThreads(section, marker) {
-  toggleThreadPanel(marker, section, section.querySelector('.diff-file-head'), 'file-review-threads', {
-    filePath: marker.dataset.fileThreadPath,
-  });
-}
-
-function toggleThreadPanel(marker, group, after, className, target) {
-  const wasOpen = state.inlineThreads?.marker === marker;
-  closeInlineThreads(wasOpen);
-  if (wasOpen) return;
-  const element = el('section', className);
-  element.id = 'inline-review-threads';
-  element.setAttribute('aria-label', target.filePath ? 'File review threads' : 'Inline review threads');
-  if (!target.filePath) group.dataset.threadOpen = 'true';
-  after.after(element);
-  marker.setAttribute('aria-expanded', 'true');
-  marker.setAttribute('aria-controls', element.id);
-  state.inlineThreads = { ...target, element, marker, group };
-  drawInlineThreads();
-  const body = element.firstElementChild;
-  const scroll = group.closest('.diff-scroll');
-  if (body && body.getBoundingClientRect().top + 90 > scroll.getBoundingClientRect().bottom) {
-    scrollToDiffElement(target.cell || group, false);
+  const above = scroll && panel.marker.getBoundingClientRect().bottom <= scroll.getBoundingClientRect().top;
+  const previousHeight = panel.element.offsetHeight;
+  panel.element.hidden = !open;
+  panel.marker.setAttribute('aria-expanded', String(open));
+  if (open) {
+    state.hiddenThreadPanels.delete(panel.key);
+  } else {
+    state.hiddenThreadPanels.add(panel.key);
+    if (state.inlineThreads === panel) state.inlineThreads = null;
   }
+  if (above) scroll.scrollTop += panel.element.offsetHeight - previousHeight;
+  if (restoreFocus) panel.marker.focus({ preventScroll: true });
+}
+
+function toggleThreadPanel(marker) {
+  const panel = ensureInlineThreadPanel(marker);
+  const open = panel.element.hidden;
+  setInlineThreadPanelOpen(panel, open);
+  state.inlineThreads = open ? panel : null;
+}
+
+function ensureInlineThreadPanel(marker) {
+  const existing = inlineThreadPanels.get(marker);
+  if (existing) return existing;
+  const filePath = marker.dataset.fileThreadPath;
+  const cell = marker.closest('.diff-cell');
+  const group = marker.closest(filePath ? '.diff-file' : '.diff-row-group');
+  const after = filePath ? group.querySelector('.diff-file-head') : cell.closest('.diff-row');
+  const side = cell?.classList.contains('left-side') ? 'left-side' : 'right-side';
+  const key = filePath ? `file:${filePath}` : cell.dataset.diffLine;
+  const element = el('section', `saved-review-threads ${filePath ? 'file-review-threads' : `inline-review-threads ${side}`}`);
+  element.id = `inline-threads-${encodeURIComponent(key)}`;
+  element.setAttribute('aria-label', filePath ? 'File review threads' : 'Inline review threads');
+  element.hidden = state.hiddenThreadPanels.has(key);
+  after.after(element);
+  marker.setAttribute('aria-expanded', String(!element.hidden));
+  marker.setAttribute('aria-controls', element.id);
+  const panel = { filePath, cell, group, element, marker, key };
+  inlineThreadPanels.set(marker, panel);
+  drawInlineThreads(panel);
+  return panel;
 }
 
 function revealFileThread(index, thread) {
@@ -2738,9 +3102,20 @@ function revealFileThread(index, thread) {
   const marker = file?.querySelector('.file-thread-marker');
   if (!marker || marker.hidden || !fileThreadsAt(marker.dataset.fileThreadPath, state.current).includes(thread)) return false;
   jumpToFile(index);
-  if (state.inlineThreads?.marker !== marker) toggleFileThreads(file, marker);
-  state.inlineThreads?.element.querySelector(`[data-thread="${thread}"] summary`)?.focus({ preventScroll: true });
+  revealInlineThread(marker, thread);
   return true;
+}
+
+function revealInlineThread(marker, thread) {
+  const panel = ensureInlineThreadPanel(marker);
+  setInlineThreadPanelOpen(panel, true);
+  state.inlineThreads = panel;
+  const details = panel.element.querySelector(`[data-thread="${thread}"]`);
+  if (details) {
+    details.open = true;
+    state.threadExpanded.set(thread, true);
+    details.querySelector('summary')?.focus({ preventScroll: true });
+  }
 }
 
 function redrawThreadEditors(container, content) {
@@ -2755,28 +3130,27 @@ function redrawThreadEditors(container, content) {
   }
 }
 
-function drawInlineThreads() {
-  const panel = state.inlineThreads;
+function drawInlineThreads(panel) {
   const workspace = state.current;
   if (!panel || !workspace) return;
   const ids = panel.filePath ? fileThreadsAt(panel.filePath, workspace)
     : threadsAt(panel.cell, workspace, state.diffMode === 'split');
   if (!ids.length) {
-    closeInlineThreads();
     return;
   }
   const body = el('div', 'inline-thread-body');
   const header = el('div', 'inline-thread-heading');
   const label = panel.filePath ? 'File review threads' : ids.length === 1 ? 'Review thread' : 'Review threads';
   header.append(el('strong', '', label),
-    button('Close', 'text-button', () => closeInlineThreads(true)));
+    button('Hide', 'text-button', () => setInlineThreadPanelOpen(panel, false, true)));
   body.append(header);
   const error = state.threadErrors.get(workspace.id);
   if (error) body.append(el('p', 'error-text', error));
   const { groups } = indexThreads(workspace.threads);
   for (const id of ids) {
     body.append(renderReviewThread(workspace, id, groups.get(id), {
-      inline: true, open: true, reply: workspace.replies?.find(reply => reply.thread === id),
+      inline: true, open: state.threadExpanded.get(id) ?? cachedThreadResolution(workspace, id) !== true,
+      reply: workspace.replies?.find(reply => reply.thread === id),
     }));
   }
   redrawThreadEditors(panel.element, body);
@@ -2825,11 +3199,10 @@ function queueReply(workspace, reply) {
 
 function showReviewThreads(thread) {
   if (!state.current) return;
-  closeInlineThreads();
-  drawReviewThreads();
-  threadsDialog.showModal();
+  if (state.reviewTab === 'overview') drawReviewThreads();
+  else selectReviewTab('overview');
   if (typeof thread === 'number') {
-    const target = threadsDialog.querySelector(`[data-thread="${thread}"]`);
+    const target = find('review-thread-list').querySelector(`[data-thread="${thread}"]`);
     if (target) {
       target.open = true;
       target.scrollIntoView({ block: 'nearest' });
@@ -2840,29 +3213,119 @@ function showReviewThreads(thread) {
 
 function drawReviewThreads() {
   const workspace = state.current;
-  if (!workspace) return;
   const list = find('review-thread-list');
-  const open = new Set([...list.querySelectorAll('details[open]')].map(item => item.dataset.thread));
-  const syncing = state.threadRequests.has(workspace.id);
+  if (!workspace || !list) return;
+  const open = new Map([...list.querySelectorAll('details[data-thread]')].map(item => [item.dataset.thread, item.open]));
+  const syncing = state.threadRequests.has(workspace.id) || state.conversationRequests.has(workspace.id);
   const cache = workspace.threads;
+  const { feed } = conversationState(workspace);
   const sync = find('sync-review-threads');
   sync.disabled = syncing || !navigator.onLine || state.replyPublishing.size > 0;
-  sync.textContent = syncing ? 'Downloading…' : cache ? 'Refresh threads' : 'Download threads';
-  find('review-threads-status').textContent = state.threadErrors.get(workspace.id)
-    || (cache ? threadsMatchRevision(workspace) ? 'Downloaded for offline reading.' : 'Cached from a different revision.'
-      : 'Connect to GitHub to download review threads.');
+  sync.textContent = syncing ? 'Downloading…' : cache && feed.complete ? 'Refresh conversation' : 'Download conversation';
+  const errors = [state.conversationErrors.get(workspace.id), state.threadErrors.get(workspace.id)].filter(Boolean);
+  find('review-threads-status').textContent = errors.join(' ')
+    || (cache && feed.complete
+      ? threadsMatchRevision(workspace) ? 'Available offline' : 'Review threads are cached from a different revision.'
+      : 'Refresh PR to finish downloading the conversation.');
   const groups = new Map(indexThreads(cache).groups);
   const replies = new Map((workspace.replies || []).map(reply => [reply.thread, reply]));
   for (const id of replies.keys()) if (!groups.has(id)) groups.set(id, []);
-  const content = document.createDocumentFragment();
-  if (!groups.size && cache) content.append(el('p', 'muted', 'No review threads.'));
+  const entries = [
+    ...feed.comments.map(comment => ({ kind: 'comment', id: comment.id, date: comment.created_at, item: comment })),
+    ...feed.reviews.map(review => ({ kind: 'review', id: review.id, date: review.submitted_at, item: review })),
+  ];
   for (const [id, comments] of groups) {
-    const reply = replies.get(id);
-    content.append(renderReviewThread(workspace, id, comments, {
-      open: open.has(String(id)) || Boolean(reply) || groups.size === 1, reply,
-    }));
+    const root = comments.find(comment => comment.id === id);
+    const review = entries.find(entry => entry.kind === 'review' && entry.id === root?.pull_request_review_id);
+    if (review) {
+      (review.threads ??= []).push({ id, comments });
+      continue;
+    }
+    const date = comments.reduce((latest, comment) => comment.created_at > latest ? comment.created_at : latest, '');
+    entries.push({ kind: 'thread', id, date, comments });
+  }
+  entries.sort((a, b) => (b.date || '').localeCompare(a.date || '') || b.id - a.id);
+  const content = document.createDocumentFragment();
+  if (!entries.length && cache && feed.complete) content.append(el('p', 'overview-empty muted', 'No conversation yet.'));
+  for (const entry of entries) {
+    if (entry.kind === 'thread') {
+      const { id, comments, date } = entry;
+      const reply = replies.get(id);
+      content.append(conversationEvent('thread', 'Review thread', date, renderReviewThread(workspace, id, comments, {
+        open: open.get(String(id)) ?? (Boolean(reply) || cachedThreadResolution(workspace, id) !== true), reply,
+      })));
+    } else {
+      const event = renderConversationEntry(workspace, entry);
+      for (const { id, comments } of entry.threads || []) {
+        event.append(renderReviewThread(workspace, id, comments, {
+          open: open.get(String(id)) ?? cachedThreadResolution(workspace, id) !== true,
+          reply: replies.get(id),
+        }));
+      }
+      content.append(event);
+    }
   }
   redrawThreadEditors(list, content);
+  updateGeneralCommentComposer(workspace);
+}
+
+const conversationDates = new Intl.DateTimeFormat('sv-SE', { dateStyle: 'short', timeStyle: 'short', hourCycle: 'h23' });
+
+function conversationEvent(kind, label, date, body, author) {
+  const event = el('article', `conversation-event conversation-${kind}`);
+  const eventHeader = el('header', 'conversation-event-header');
+  if (author) eventHeader.append(el('strong', '', author));
+  eventHeader.append(el('span', 'conversation-type', label));
+  const stamp = new Date(date ?? '');
+  if (Number.isFinite(stamp.getTime())) {
+    const time = el('time', 'conversation-date', conversationDates.format(stamp));
+    time.dateTime = date;
+    eventHeader.append(time);
+  }
+  event.append(eventHeader, body);
+  return event;
+}
+
+function renderConversationEntry(workspace, { kind, id, date, item }) {
+  const review = kind === 'review';
+  const label = review ? ({
+    APPROVED: 'Approved', CHANGES_REQUESTED: 'Requested changes', DISMISSED: 'Dismissed review',
+  })[item.state] || 'Review summary' : 'General comment';
+  const body = el('div', 'conversation-event-body');
+  if (item.body?.trim()) body.append(renderMarkdown(item.body));
+  const link = button('Open on GitHub ↗', 'text-button', () =>
+    openUrl(`${pullUrl(workspace)}#${review ? 'pullrequestreview' : 'issuecomment'}-${id}`));
+  body.append(link);
+  const event = conversationEvent(kind, label, date, body, item.user?.login || 'GitHub user');
+  if (review) event.dataset.verdict = item.state;
+  return event;
+}
+
+function syncDiscussion(workspace) {
+  return Promise.all([syncReviewThreads(workspace), syncPRConversation(workspace)]);
+}
+
+async function syncPRConversation(workspace) {
+  const { id } = workspace;
+  if (!navigator.onLine) return false;
+  const pending = state.conversationRequests.get(id);
+  if (pending) return pending.then(() => true, () => false);
+  const request = invoke('sync_pr_conversation', { id });
+  state.conversationRequests.set(id, request);
+  state.conversationErrors.delete(id);
+  if (state.reviewTab === 'overview' && state.current?.id === id) drawReviewThreads();
+  try {
+    const feed = await request;
+    conversationState(workspace).feed = feed;
+    if (state.current?.id === id) conversationState(state.current).feed = feed;
+    return true;
+  } catch (error) {
+    state.conversationErrors.set(id, message(error));
+    return false;
+  } finally {
+    state.conversationRequests.delete(id);
+    if (state.reviewTab === 'overview' && state.current?.id === id) drawReviewThreads();
+  }
 }
 
 function renderReviewThread(workspace, id, comments, { inline, open, reply }) {
@@ -2871,22 +3334,35 @@ function renderReviewThread(workspace, id, comments, { inline, open, reply }) {
   const details = el('details', 'review-thread');
   details.dataset.thread = id;
   details.open = open;
+  if (inline) details.addEventListener('toggle', () => {
+    if (details.open !== open) state.threadExpanded.set(id, details.open);
+  });
   const count = `${comments.length} comment${comments.length === 1 ? '' : 's'}`;
   const number = first?.line || first?.original_line;
-  details.append(el('summary', 'mono', inline ? count : first
-    ? `${first.path}${number ? `:${number}` : ''}${first.subject_type === 'file' ? ' · Entire file' : ''} · ${count}`
-    : 'Reply draft for a thread missing from the cache'));
+  const resolved = cachedThreadResolution(workspace, id) === true;
+  const author = first?.user?.login || 'GitHub user';
+  const summary = el('summary', '', first ? `${author} · ${count}` : 'Reply draft for a thread missing from the cache');
+  if (!inline && first) {
+    summary.append(el('span', 'thread-location mono', `${first.path}${number ? `:${number}` : ''}${first.subject_type === 'file' ? ' · Entire file' : ''}`));
+  }
+  if (resolved) summary.append(el('span', 'thread-resolved', 'Resolved'));
+  details.append(summary);
   const actions = el('div', 'thread-actions');
   const index = !inline && workspace.snapshot.files.findIndex(file => file.path === first?.path);
   if (!inline && index >= 0) actions.append(button('Jump to diff', 'small-button', () => {
-    threadsDialog.close();
+    selectReviewTab('files');
     requestAnimationFrame(() => {
       if (state.current !== workspace) return;
       if (state.comparison) showComparison(null);
       if (first.subject_type === 'file' && revealFileThread(index, id)) return;
       const side = first.side || 'RIGHT';
       const number = threadsMatchRevision(workspace) && first.line;
-      if (!number || !revealDiffMatch({ index, side, number, key: lineKey(first.path, side, number) })) jumpToFile(index);
+      const code = number && revealDiffMatch({ index, side, number, key: lineKey(first.path, side, number) });
+      if (!code) jumpToFile(index);
+      else {
+        const marker = code.closest('.diff-cell').querySelector('.line-thread-marker');
+        if (marker) revealInlineThread(marker, id);
+      }
     });
   }));
   if (root) actions.append(...threadResolutionControls(workspace, id));
@@ -2895,16 +3371,23 @@ function renderReviewThread(workspace, id, comments, { inline, open, reply }) {
   for (const comment of comments) {
     const item = el('article', 'thread-comment');
     item.append(el('strong', '', comment.user?.login || 'GitHub user'),
-      el('p', '', comment.body.replace(/\s*<!-- maeppchen-(?:reply|file):[0-9a-f-]+ -->\s*$/i, '')));
+      renderMarkdown(comment.body.replace(/\s*<!-- maeppchen-(?:reply|file):[0-9a-f-]+ -->\s*$/i, '')));
     details.append(item);
   }
   if (root || reply) details.append(threadReplyEditor(workspace, id, reply, Boolean(root)));
   return details;
 }
 
+function redrawInlineThreadPanels() {
+  for (const marker of find('diff-scroll')?.querySelectorAll('.line-thread-marker, .file-thread-marker:not([hidden])') || []) {
+    const panel = inlineThreadPanels.get(marker);
+    if (panel) drawInlineThreads(panel);
+  }
+}
+
 function redrawThreadViews() {
-  if (threadsDialog.open) drawReviewThreads();
-  drawInlineThreads();
+  if (state.reviewTab === 'overview') drawReviewThreads();
+  else redrawInlineThreadPanels();
 }
 
 function threadReplyEditor(workspace, thread, existing, hasRoot) {
@@ -2956,7 +3439,7 @@ async function syncReviewThreads(workspace) {
   const request = invoke('sync_review_threads', { id: workspace.id });
   state.threadRequests.set(workspace.id, request);
   state.threadErrors.delete(workspace.id);
-  if (threadsDialog.open && state.current === workspace) drawReviewThreads();
+  if (state.reviewTab === 'overview' && state.current === workspace) drawReviewThreads();
   try {
     const result = await request;
     workspace.threads = result.threads;
@@ -3043,21 +3526,29 @@ function prepareRustHints(workspace, allowDownload) {
   return status.promise;
 }
 
-function extraCheckbox(key, selected, disabled, onChange) {
-  const label = el('label', 'check-label extra-check');
-  const input = el('input');
-  input.type = 'checkbox';
-  input.checked = selected.has(key);
-  input.disabled = disabled;
-  input.addEventListener('change', () => {
-    if (input.checked) selected.add(key);
-    else selected.delete(key);
-    onChange?.();
-  });
-  const text = key === 'outline' ? 'Generate AI outline and file teasers' : extraLabels[key];
+function extraCheckbox(key, selected, disabled, onChange, availability) {
+  const label = el(availability?.ready ? 'div' : 'label', 'check-label extra-check');
+  if (availability?.ready) {
+    const mark = el('span', 'feature-checkmark', '✓');
+    mark.setAttribute('aria-hidden', 'true');
+    label.append(mark);
+  } else {
+    const input = el('input');
+    input.type = 'checkbox';
+    input.checked = selected.has(key);
+    input.disabled = disabled;
+    input.addEventListener('change', () => {
+      if (input.checked) selected.add(key);
+      else selected.delete(key);
+      onChange?.();
+    });
+    label.append(input);
+  }
+  const text = key === 'outline' && !availability ? 'Generate AI outline and file teasers' : extraLabels[key];
   const copy = el('span', 'extra-check-copy');
   copy.append(el('span', 'extra-check-title', text), ' ', el('span', 'extra-check-description', extraDescriptions[key]));
-  label.append(input, copy);
+  label.append(copy);
+  if (availability) label.append(el('span', `feature-state${availability.ready ? ' ready' : ''}`, availability.text));
   return label;
 }
 
@@ -3077,7 +3568,7 @@ async function downloadExtras(workspace, selected, report) {
   };
   const rust = selected.has('rust') ? prepareRustHints(workspace, true) : null;
   const history = selected.has('history') ? invoke('cache_comparison_history', { id }) : null;
-  const threads = selected.has('threads') ? syncReviewThreads(workspace) : null;
+  const threads = selected.has('threads') ? syncDiscussion(workspace) : null;
   const jobs = {
     rust: async () => {
       await rust;
@@ -3086,12 +3577,12 @@ async function downloadExtras(workspace, selected, report) {
     history: () => history,
     threads: async () => {
       await threads;
-      return state.threadErrors.get(id);
+      return [state.threadErrors.get(id), state.conversationErrors.get(id)].filter(Boolean).join(' ');
     },
     mentions: async () => {
       if (threads) await threads;
       const active = state.current?.id === id ? state.current : workspace;
-      await lookupMentions(active, true, true).done;
+      await lookupMentions(active, true, { retry: true }).done;
     },
     outline: async () => {
       await generate(id);
@@ -3099,11 +3590,7 @@ async function downloadExtras(workspace, selected, report) {
     },
     context: async () => {
       if (rust) await rust;
-      const before = report && !rust ? report : await invoke('offline_readiness', { id });
-      if (!before.missing_context.length) return;
-      await invoke('cache_offline_context', { id, paths: before.missing_context });
-      const after = await invoke('offline_readiness', { id });
-      if (after.missing_context.length) return `${after.missing_context.length} files could not be cached.`;
+      return cacheFileContext(id, null, rust ? null : report, true);
     },
     checkpoint: async () => {
       if (history) await history.catch(() => {});
@@ -3126,12 +3613,25 @@ async function downloadExtras(workspace, selected, report) {
   if (state.extraDownloads.get(id) !== download) return;
   if (state.current?.id === id) {
     announce(download.error || 'Selected extras are ready offline.');
+    void updateOfflineIndicators(workspace);
     render(true);
   }
   if (offlinePanel?.workspace.id === id) {
     offlinePanel.selected.clear();
     await inspectOfflineReadiness(offlinePanel);
   }
+}
+
+async function cacheFileContext(id, scope, report, rememberAll = false) {
+  const before = report || await invoke('offline_readiness', { id });
+  const inScope = path => !scope || scope.has(path);
+  const paths = before.missing_context.filter(inScope);
+  if (!paths.length && !rememberAll) return;
+  await invoke('cache_offline_context', { id, paths, all: rememberAll });
+  if (!paths.length) return;
+  const after = await invoke('offline_readiness', { id });
+  const missing = after.missing_context.filter(inScope).length;
+  if (missing) return `${missing} files could not be cached.`;
 }
 
 let offlinePanel = null;
@@ -3165,12 +3665,15 @@ function drawOfflineReadiness(panel) {
   const busy = Boolean(download?.pending);
   const submit = find('offline-download');
   const output = find('offline-details');
-  find('offline-status').textContent = busy ? 'Preparing selected extras…' : panel.error || download?.error || '';
+  find('offline-status').textContent = busy ? 'Preparing selected extras…'
+    : panel.error || download?.error || (navigator.onLine ? '' : 'Connect to download or generate extras.');
   const updateSubmit = () => {
+    const count = selected.size;
+    const needsRefresh = [...selected].some(key => key !== 'outline');
     submit.textContent = selected.has('outline')
-      ? (selected.size === 1 ? 'Generate outline' : 'Prepare selected')
-      : 'Download selected';
-    submit.disabled = busy || !navigator.onLine || !report || !selected.size;
+      ? (count === 1 ? 'Generate outline' : `Prepare ${count} options`)
+      : needsRefresh ? 'Refresh offline data' : 'Ready offline';
+    submit.disabled = busy || !navigator.onLine || !report || !count;
   };
   updateSubmit();
   if (!report) {
@@ -3178,45 +3681,46 @@ function drawOfflineReadiness(panel) {
     return;
   }
   output.replaceChildren();
-  const statuses = el('dl', 'offline-items');
-  const options = el('div', 'download-checks');
-  const row = (key, status, available) => {
-    statuses.append(el('dt', '', extraLabels[key]), el('dd', '', status));
-    if (available) selected.delete(key);
-    else options.append(extraCheckbox(key, selected, busy || !navigator.onLine, updateSubmit));
+  const options = el('div', 'offline-features');
+  const row = (key, text, ready, container = options) => {
+    if (ready) selected.delete(key);
+    else if (key !== 'outline') selected.add(key);
+    container.append(extraCheckbox(key, selected, key !== 'outline' || ready || busy || !navigator.onLine, updateSubmit, { text, ready }));
   };
   const { cached_context: cached, missing_context: missing, history } = report;
-  const historyStatus = history?.ranges_ready ? 'All commit ranges available offline'
-    : history?.cached ? `${history.cached}/${history.total} base comparisons cached` : 'Not downloaded';
-  row('history', historyStatus, history?.ranges_ready);
-  row('context', `${cached.length}/${cached.length + missing.length} files cached`, !missing.length);
-  const threadsReady = report.threads === 'ready';
-  const missingResolution = threadsReady && needsThreadsSync(workspace);
-  row('threads', missingResolution ? 'Cached · resolution status unavailable'
-    : { ready: 'Cached for this revision', stale: 'Cached for an earlier revision', missing: 'Not downloaded' }[report.threads],
-    threadsReady && !missingResolution);
-  row('mentions', report.mentions_cached ? 'Saved for offline use' : 'Not downloaded', report.mentions_cached);
   if (report.rust !== 'none') row('rust', {
-    dependencies: 'Source and dependencies cached',
-    source: 'Source cached',
+    dependencies: 'Ready offline',
+    source: 'Dependencies missing',
     missing: 'Not downloaded',
   }[report.rust], report.rust === 'dependencies');
+  row('context', `${cached.length}/${cached.length + missing.length} files cached`, !missing.length);
+  const historyStatus = history?.ranges_ready ? 'Ready offline'
+    : history?.cached ? `${history.cached}/${history.total} base comparisons cached` : 'Not downloaded';
+  row('history', historyStatus, history?.ranges_ready);
+  const threadsReady = report.threads === 'ready';
+  const conversationReady = conversationState(workspace).feed.complete;
+  const missingResolution = threadsReady && needsThreadsSync(workspace);
+  row('threads', missingResolution ? 'Resolution status missing'
+    : threadsReady && !conversationReady ? 'Threads only'
+    : { ready: 'Ready offline', stale: 'Earlier revision', missing: conversationReady ? 'Comments and summaries only' : 'Not downloaded' }[report.threads],
+    threadsReady && conversationReady && !missingResolution);
+  row('mentions', report.mentions_cached ? 'Ready offline' : 'Not downloaded', report.mentions_cached);
+  if (report.comparison_cached != null) row('checkpoint', report.comparison_cached ? 'Ready offline' : 'Not downloaded', report.comparison_cached);
+  output.append(options);
   const outlineReady = workspace.snapshot.outline.length > 0 && workspace.snapshot.files.every(file => file.teaser);
-  row('outline', outlineReady ? 'Saved for offline use' : 'Not generated', outlineReady);
-  if (report.comparison_cached != null) row('checkpoint', report.comparison_cached ? 'Cached' : 'Not downloaded', report.comparison_cached);
-  output.append(statuses);
-  for (const [label, paths] of [['Files with cached context', cached], ['Files missing context', missing]]) {
-    if (!paths.length) continue;
-    const details = el('details');
-    const list = el('ul', 'offline-paths mono');
-    for (const path of paths) list.append(el('li', '', path));
-    details.append(el('summary', '', `${label} (${paths.length})`), list);
+  const generated = el('div', 'offline-features offline-generated');
+  row('outline', outlineReady ? 'Ready offline' : 'Not generated', outlineReady, generated);
+  output.append(generated);
+  if (cached.length || missing.length) {
+    const details = el('details', 'offline-cache-details');
+    details.append(el('summary', '', 'File cache details'));
+    for (const [label, paths] of [['Files with cached context', cached], ['Files missing context', missing]]) {
+      if (!paths.length) continue;
+      const list = el('ul', 'offline-paths mono');
+      for (const path of paths) list.append(el('li', '', path));
+      details.append(el('h3', '', `${label} (${paths.length})`), list);
+    }
     output.append(details);
-  }
-  if (options.childElementCount) {
-    const group = el('fieldset', 'offline-options');
-    group.append(el('legend', '', 'Prepare for offline use'), options);
-    output.append(group);
   }
   updateSubmit();
 }
@@ -3226,7 +3730,10 @@ find('offline-download').addEventListener('click', () => {
   if (panel?.report && panel.selected.size) void downloadExtras(panel.workspace, new Set(panel.selected), panel.report);
 });
 find('offline-close').addEventListener('click', () => find('offline-readiness').close());
-find('offline-readiness').addEventListener('close', () => { offlinePanel = null; });
+find('offline-readiness').addEventListener('close', () => {
+  offlinePanel = null;
+  find('review-offline-options')?.focus({ preventScroll: true });
+});
 
 const dialog = find('settings');
 let settingsPoll = null;
@@ -3400,8 +3907,6 @@ find('register-github-app').addEventListener('click', () => authAction('open_git
 find('settings-button').addEventListener('click', () => showSettings());
 find('close-settings').addEventListener('click', () => dialog.close());
 find('home-button').addEventListener('click', () => showLibrary());
-find('close-review-threads').addEventListener('click', () => threadsDialog.close());
-find('sync-review-threads').addEventListener('click', () => void syncReviewThreads(state.current));
 
 function nextUnviewed(workspace, from = state.selectedFile) {
   const files = workspace.snapshot.files;
@@ -3474,8 +3979,7 @@ function nextFeedback(workspace) {
     const cell = code?.closest('.diff-cell');
     const marker = cell?.querySelector('.line-thread-marker');
     if (marker && threadsAt(cell, workspace, state.diffMode === 'split').length === 1) {
-      if (state.inlineThreads?.cell !== cell) toggleInlineThreads(cell, marker);
-      marker.focus({ preventScroll: true });
+      revealInlineThread(marker, item.thread);
       return;
     }
   }
@@ -3497,6 +4001,7 @@ document.addEventListener('keydown', event => {
   const key = event.key.toLowerCase();
   if (command && key === 'f') {
     event.preventDefault();
+    selectReviewTab('files');
     diffSearch.open();
   } else if (command && key === 'g' && diffSearch.isOpen) {
     event.preventDefault();
@@ -3548,3 +4053,40 @@ Promise.all([
     refreshControls();
   }
 });
+
+async function updateOfflineIndicators(workspace) {
+  try {
+    const report = await invoke('offline_readiness', { id: workspace.id });
+    state.offlineReports ??= new Map();
+    state.offlineReports.set(workspace.id, report);
+    if (state.current === workspace) render(true);
+  } catch {}
+}
+
+// Markdown editors share the same renderer as published comments.
+function installMarkdownPreviews() {
+  for (const input of document.querySelectorAll('textarea.comment-input:not([data-markdown-preview])')) {
+    input.dataset.markdownPreview = 'true';
+    const wrapper = el('div', 'markdown-editor');
+    const tabs = el('div', 'markdown-editor-tabs');
+    const preview = el('div', 'markdown-editor-preview');
+    preview.hidden = true;
+    const write = button('Write', 'text-button', () => select(false));
+    const show = button('Preview', 'text-button', () => select(true));
+    function select(active) {
+      preview.hidden = !active;
+      input.hidden = active;
+      write.setAttribute('aria-pressed', String(!active));
+      show.setAttribute('aria-pressed', String(active));
+      if (active) preview.replaceChildren(input.value.trim() ? renderMarkdown(input.value) : el('p', 'muted', 'Nothing to preview.'));
+      else input.focus({ preventScroll: true });
+    }
+    write.setAttribute('aria-pressed','true');
+    show.setAttribute('aria-pressed','false');
+    tabs.append(write, show);
+    input.before(wrapper);
+    wrapper.append(tabs, input, preview);
+  }
+}
+new MutationObserver(installMarkdownPreviews).observe(document.body, { childList: true, subtree: true });
+installMarkdownPreviews();

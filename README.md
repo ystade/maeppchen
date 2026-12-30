@@ -15,24 +15,24 @@ You can also [build Mäppchen from source](#develop-and-test).
 ## Review your first PR
 
 1. **Connect GitHub.** Open **Settings → Use GitHub CLI** to use your existing GitHub account. If needed, install [GitHub CLI](https://cli.github.com/) and run `gh auth login --hostname github.com` first. You can download public PRs without signing in. Publishing and private repositories need GitHub access.
-2. **Download while online.** Paste a `github.com` PR URL and click **Download PR**. The regular download saves the description and diff. Open **Optional extras** to prepare the additional data you want offline. Mäppchen remembers those choices for the next PR.
-3. **Review offline.** Reopen the PR from **Downloaded reviews**. Jump to a file from the tree, search with **⌘F**, and mark reviewed files **Viewed**. Click a line number to comment, or drag across line numbers to select a range. Click **Comment** to save it as Markdown feedback in your local draft.
+2. **Download while online.** Paste a `github.com` PR URL and click **Download PR**. The download prepares the description, diff, full file context, commit history, conversation, mention suggestions, and Rust hints and dependencies. An incomplete download shows the failed items and can be retried with **Refresh PR**. AI outlines remain explicitly requested.
+3. **Review offline.** Reopen the PR from **Downloaded reviews**. Mäppchen restores that PR’s selected commit range and reading position. Jump to a file from the tree, search with **⌘F**, and mark reviewed files **Viewed**. Click a line number to comment, or drag across line numbers to select a range. Click **Comment** to save it as Markdown feedback in your local draft.
 4. **Publish when connected.** Open **Draft review**, enter an overall summary, and choose **Comment**, **Approve**, or **Request changes**. Click **Done**, then use the publish button. Mäppchen selects **Comment** automatically on your own PRs.
 
 ## What you can review offline
 
 | Feature | How to use it |
 | --- | --- |
-| **Saved PR description and diff** | Open **Description** beside the title. Choose an Ayu Dark–inspired **Split** or **Unified** diff. The split panes scroll horizontally independently, and the divider is resizable. Small edits highlight the changed words within each line. |
+| **Saved PR description and diff** | Read the PR description in **Overview**. Choose an Ayu Dark–inspired **Split** or **Unified** diff. The split panes scroll horizontally independently, and the divider is resizable. Small edits highlight the changed words within each line. |
 | **Navigation and progress** | Jump through the directory tree and collapse files or folders. **Viewed** marks and collapses a file. The top bar shows additions, deletions, and how many files and changed lines you’ve reviewed. Mäppchen restores your reading position and folding when you reopen a PR. |
-| **Full file context** | Download this extra to expand unchanged lines above and below hunks offline. Use the arrows in the hunk header. You can also expand a file online to cache its context individually. |
-| **PR commit history** | Download this extra to switch between commits and compare ranges offline, including ranges you haven’t opened before. The comparison picker also offers **Full PR** and **Since my last review**. |
-| **GitHub review threads** | Download this extra to read existing inline and file discussions, draft replies, and queue thread resolutions or reopenings offline. |
-| **GitHub mention suggestions** | Download this extra to find people by GitHub username or display name while typing `@` offline. Use the arrow keys and Enter or Tab, or click a result to insert `@username`. |
+| **Full file context** | Expand unchanged lines above and below hunks using the arrows. Context is prepared during download and refresh. |
+| **PR commit history** | Switch between downloaded commits and compare arbitrary ranges locally, including ranges you haven’t opened before. The comparison picker also offers **Full PR** and **Since my last review**. |
+| **GitHub conversation** | Read general PR comments, review summaries, and inline and file discussions cached during download. Draft replies and queue thread resolutions or reopenings offline. |
+| **GitHub mention suggestions** | Find cached people by GitHub username or display name while typing `@` offline. Use the arrow keys and Enter or Tab, or click a result to insert `@username`. |
 | **AI outline and file teasers** | Generate an optional PR outline and a short description of each changed file while connected. The results are available offline. |
-| **Rust hints and dependencies** | Prepare the PR’s Rust sources and dependencies while connected for offline type hovers and definition navigation. |
+| **Rust hints and dependencies** | Rust sources and dependencies are prepared during download for local type hovers and definition navigation. |
 
-Click the offline status near the PR title to open **Offline readiness**. It shows what’s saved and lets you prepare extras for an existing download. The library shows separate indicators for a saved PR and a saved AI outline.
+Open **Offline options** next to **Draft review** to see what’s saved and prepare extras for an existing download. The library shows separate indicators for a saved PR and a saved AI outline.
 
 Mäppchen attempts to recover missing text patches from GitHub’s full PR diff. Binary files and files without an available text patch appear with the metadata GitHub supplies. GitHub lists up to 3,000 changed files per PR. Full file context supports UTF-8 text up to 2 MB per file.
 
@@ -47,10 +47,10 @@ Mäppchen attempts to recover missing text patches from GitHub’s full PR diff.
 
 - **Line and range comments.** Click a line number or drag across line numbers on the same side of a hunk. Shift-click also selects the other endpoint. Use **Comment** to finish the draft and preview the Markdown. Saved comments can be edited or deleted before publishing.
 - **Suggestions and file comments.** Use **Add suggestion** on the After side to propose replacement text. Mäppchen previews a saved suggestion as a diff. Use **Comment on file** in a file’s header to open a file-wide discussion.
-- **Threads and mentions.** A speech bubble in the tree marks an existing discussion, and a pencil marks your draft feedback. Open threads from a line, a file header, or **Review threads**. You can draft replies and queue **Resolve thread** or **Reopen thread** offline. The mention picker draws from repository assignees, the PR author, and cached commenters. If you skip the download option, the first online lookup caches suggestions for that PR.
+- **Threads and mentions.** A speech bubble in the tree marks an existing discussion, and a pencil marks your draft feedback. Read the newest-first conversation in **Overview** or open threads in the diff, where resolved threads start collapsed. The general comment composer saves drafts offline and posts directly to the PR when you’re connected. Use **Jump to diff** in Overview to go to a thread’s location. You can draft replies and queue **Resolve thread** or **Reopen thread** offline. The mention picker draws from repository assignees, the PR author, and cached commenters. Mention lookups use the locally downloaded suggestions in both online and offline mode.
 - **Review completion.** **Draft review** lists your saved feedback and lets you jump back to it. **Done** marks the downloaded revision complete when the summary has text and **Mark review done when I press Done** is checked. After the first completion, use **Review done** to toggle that state. Completion is local to the downloaded revision.
 - **One publish action.** Mäppchen submits the summary and inline comments as a GitHub review, sends file comments as file discussions, and syncs queued replies and thread status changes. Thread status changes alone can be synced without a summary. GitHub applies your account’s permissions to each operation. If delivery is uncertain, use **Check GitHub**. Feedback GitHub hasn’t confirmed stays in Mäppchen.
-- **Refresh safely.** **Refresh PR** checks for new commits and refreshes review threads if you previously downloaded them. Mäppchen keeps Viewed marks for unchanged files and moves drafts whose anchors match unambiguously. Use **Place draft** for comments that need a new anchor, and **Offline readiness** to prepare extras for the new revision.
+- **Refresh safely.** **Refresh PR** checks for new commits and updates the offline extras already downloaded for that PR, including Rust hints and dependencies, file context, commit history and saved comparisons, review threads, and mention suggestions. Generate the AI outline explicitly for each new revision. Mäppchen keeps Viewed marks for unchanged files and moves drafts whose anchors match unambiguously. Use **Place draft** for comments that need a new anchor.
 
 ### Keyboard shortcuts
 
@@ -80,7 +80,7 @@ Generating an outline sends the PR title, description, paths, and excerpts of ch
 
 ### Rust hints and definitions
 
-Install the language server with `rustup component add rust-analyzer`, then download **Rust hints and dependencies**. Mäppchen prepares source for the PR head without an existing checkout. Hover over an identifier on the **After** side for type information or documentation. **⌘-click** to peek at a definition. In the popup you can scroll, hover, follow another definition, or click **Back** to restore the previous definition and its scroll position.
+With rustup, install the language server and standard-library sources with `rustup component add rust-analyzer rust-src`, then download **Rust hints and dependencies**. Mäppchen can also use standard-library sources from a local Rust installation such as Homebrew. Mäppchen prepares source for the PR head without an existing checkout. Hover over an identifier on the **After** side for type information or documentation. **⌘-click** to peek at a definition. In the popup you can scroll, hover, follow another definition, or click **Back** to restore the previous definition and its scroll position.
 
 Mäppchen uses Cargo metadata to resolve dependencies while connected and saves them in an isolated cache. If dependency fetching fails, project-only hints may still work. Types that require generated code, build scripts, or procedural macros can be unavailable.
 
@@ -118,7 +118,7 @@ rustup target add aarch64-apple-darwin x86_64-apple-darwin
 npm run build:dmg -- --target universal-apple-darwin -- --locked
 ```
 
-The Rust integration tests use loopback networking. The optional rust-analyzer integration test can be run with `cargo test --manifest-path src-tauri/Cargo.toml --locked -- --include-ignored` after you install rust-analyzer. Set `MAEPPCHEN_DATA_DIR` before launching to isolate the app’s data and cache during manual testing.
+The Rust integration tests use loopback networking. The optional rust-analyzer integration test can be run with `cargo test --manifest-path src-tauri/Cargo.toml --locked -- --include-ignored` after you install rust-analyzer and the Rust standard-library sources. Set `MAEPPCHEN_DATA_DIR` before launching to isolate the app’s data and cache during manual testing.
 
 The frontend is plain JavaScript and CSS in `frontend/`. The Tauri commands, GitHub integration, language support, and SQLite persistence live in `src-tauri/src/`. For a manual smoke test, download a PR in a test repo, disconnect, save feedback on both sides of the diff, quit and reopen Mäppchen, then reconnect and publish. Confirm both inline comments appear under one review on GitHub.
 

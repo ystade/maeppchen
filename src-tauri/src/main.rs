@@ -313,6 +313,7 @@ async fn mention_candidates(
     app: State<'_, App>,
     id: i64,
     online: bool,
+    refresh: Option<bool>,
 ) -> Result<Vec<MentionUser>> {
     let (pull, cached, mut logins) = local_storage(app.clone(), move |store| {
         let snapshot = store.snapshot(id)?;
@@ -332,6 +333,11 @@ async fn mention_candidates(
     })
     .await?;
 
+    let cached = if online && refresh.unwrap_or_default() {
+        None
+    } else {
+        cached
+    };
     let profiles_cached = matches!(&cached, Some(CachedMentions::Profiles(_)));
     let mut github = None;
     let mut profiles = match cached {
@@ -429,6 +435,62 @@ async fn sync_review_threads(app: State<'_, App>, id: i64) -> Result<Workspace> 
         },
     )?;
     store.workspace(id)
+}
+
+#[tauri::command]
+async fn sync_pr_conversation(app: State<'_, App>, id: i64) -> Result<model::PullConversation> {
+    let _guard = app.review_work.lock().await;
+    let pull = local_storage(app.clone(), move |store| Ok(store.snapshot(id)?.pull)).await?;
+    let github = GitHub::new(&app.client, app.auth.github_token(&app.client).await?);
+    let feed = github.pull_conversation(&pull).await?;
+    with_store(&app.store, move |store| {
+        store.save_conversation(&pull.key(), &feed)?;
+        Ok(feed)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn save_general_comment(app: State<'_, App>, id: i64, body: String) -> Result<()> {
+    local_storage(app, move |store| {
+        let pull = store.snapshot(id)?.pull;
+        store.save_general_comment(&pull.key(), &body)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn publish_general_comment(app: State<'_, App>, id: i64) -> Result<model::ConversationState> {
+    let _guard = app.review_work.lock().await;
+    let (pull, draft) = local_storage(app.clone(), move |store| {
+        let pull = store.snapshot(id)?.pull;
+        let draft = store.conversation(&pull.key())?.draft;
+        Ok((pull, draft))
+    })
+    .await?;
+    let body = draft.trim();
+    if body.is_empty() || body.encode_utf16().count() > 65_400 {
+        return Err("Enter a comment of up to 65,400 characters.".into());
+    }
+    let token = app
+        .auth
+        .github_token(&app.client)
+        .await?
+        .ok_or("Sign in to GitHub to post a PR comment.")?;
+    let github = GitHub::new(&app.client, Some(token));
+    let comment = github
+        .post_general_comment(&pull, body)
+        .await
+        .map_err(|error| match error {
+            PublishError::Rejected(message) | PublishError::Uncertain(message) => message,
+        })?;
+    with_store(&app.store, move |store| {
+        store.finish_general_comment(&pull.key(), &draft, comment)
+    })
+    .await
+    .map_err(|error| {
+        format!("GitHub accepted the comment, but Mäppchen could not save the receipt. {error}")
+    })
 }
 
 #[tauri::command]
@@ -584,30 +646,129 @@ async fn download(app: State<'_, App>, url: String) -> Result<Workspace> {
     save_download(&app.store, previous, snapshot).await
 }
 
+#[derive(Serialize)]
+struct RefreshedDownload {
+    workspace: Workspace,
+    extras: RefreshExtras,
+}
+
+#[derive(Serialize)]
+struct RefreshExtras {
+    rust: bool,
+    history: bool,
+    commit_list: bool,
+    mentions: bool,
+    all_context: bool,
+    context: Vec<String>,
+    comparisons: Vec<String>,
+}
+
 #[tauri::command]
-async fn refresh_download(app: State<'_, App>, id: i64) -> Result<Workspace> {
+async fn refresh_download(app: State<'_, App>, id: i64) -> Result<RefreshedDownload> {
     let _guard = app.review_work.lock().await;
     let workspace = app.db()?.workspace(id)?;
     if workspace.pending {
         return Err("Check the previous publish attempt before refreshing.".into());
     }
     let snapshot = &workspace.snapshot;
+    let expandable: Vec<_> = snapshot
+        .files
+        .iter()
+        .filter(|file| file.can_expand())
+        .map(|file| file.path.clone())
+        .collect();
+    if !expandable.is_empty() {
+        with_store(&app.store, move |store| {
+            let cached = store.cached_context_paths(id)?;
+            if expandable.iter().all(|path| cached.contains(path)) {
+                store.remember_full_context(id)?;
+            }
+            Ok(())
+        })
+        .await?;
+    }
     let github = GitHub::new(&app.client, app.auth.github_token(&app.client).await?);
     let metadata = github.metadata(&snapshot.pull).await?;
-    if metadata.base.sha == snapshot.base && metadata.head.sha == snapshot.head {
-        if metadata.description() == snapshot.description {
-            return Ok(workspace);
+    let workspace = if metadata.base.sha == snapshot.base && metadata.head.sha == snapshot.head {
+        if metadata.description() == snapshot.description
+            && metadata.base.branch == snapshot.base_branch
+            && metadata.head.branch == snapshot.head_branch
+        {
+            workspace
+        } else {
+            with_store(&app.store, move |store| {
+                let mut workspace = store.workspace(id)?;
+                workspace.snapshot.description = metadata.description().into();
+                workspace.snapshot.base_branch = metadata.base.branch;
+                workspace.snapshot.head_branch = metadata.head.branch;
+                store.put_snapshot(workspace.snapshot.clone())?;
+                Ok(workspace)
+            })
+            .await?
         }
-        return with_store(&app.store, move |store| {
-            let mut workspace = store.workspace(id)?;
-            workspace.snapshot.description = metadata.description().into();
-            store.put_snapshot(workspace.snapshot.clone())?;
-            Ok(workspace)
+    } else {
+        let refreshed = github.download(snapshot.pull.clone(), &metadata).await?;
+        save_download(&app.store, Some(id), refreshed).await?
+    };
+    let refreshed_id = workspace.id;
+    let pull = workspace.snapshot.pull.clone();
+    let (workspace, downloaded) = with_store(&app.store, move |store| {
+        let pr = pull.key();
+        let downloaded = store.downloaded_extras(&pr)?;
+        if refreshed_id != id {
+            store.carry_comparison_ranges(refreshed_id, &pr)?;
+        }
+        Ok((store.workspace(refreshed_id)?, downloaded))
+    })
+    .await?;
+    let extras = refresh_extras(&workspace, downloaded, &app.rust_cache, &app.history_cache);
+    Ok(RefreshedDownload { workspace, extras })
+}
+
+fn refresh_extras(
+    workspace: &Workspace,
+    downloaded: store::DownloadedExtras,
+    rust_cache: &std::path::Path,
+    history_cache: &std::path::Path,
+) -> RefreshExtras {
+    let pull = &workspace.snapshot.pull;
+    let rust = downloaded.revisions.iter().any(|(_, head)| {
+        rust_source::revision_path(rust_cache, pull, head)
+            .is_ok_and(|root| root.join(rust_source::PROJECT).is_file())
+    });
+    let history = downloaded.revisions.iter().any(|(base, head)| {
+        history::revision_path_at(history_cache, pull, base, head).is_ok_and(|root| root.is_dir())
+    });
+    let context = workspace
+        .snapshot
+        .files
+        .iter()
+        .filter(|file| {
+            file.can_expand()
+                && (downloaded.context.contains(&file.path)
+                    || file
+                        .previous_path
+                        .as_ref()
+                        .is_some_and(|path| downloaded.context.contains(path)))
         })
-        .await;
+        .map(|file| file.path.clone())
+        .collect();
+    let comparisons = downloaded
+        .comparisons
+        .into_iter()
+        .filter(|base| {
+            base != &workspace.snapshot.head && !workspace.cached_comparisons.contains(base)
+        })
+        .collect();
+    RefreshExtras {
+        rust,
+        history,
+        commit_list: downloaded.commit_list,
+        mentions: downloaded.mentions,
+        all_context: downloaded.all_context,
+        context,
+        comparisons,
     }
-    let refreshed = github.download(snapshot.pull.clone(), &metadata).await?;
-    save_download(&app.store, Some(id), refreshed).await
 }
 
 async fn save_download(
@@ -674,6 +835,10 @@ async fn load_comparison(
             let mut matching = commits
                 .iter()
                 .map(|commit| &commit.sha)
+                .chain(
+                    std::iter::once(&snapshot.base)
+                        .filter(|base| !commits.iter().any(|commit| &commit.sha == *base)),
+                )
                 .filter(|sha| sha.starts_with(&base));
             if let Some(first) = matching.next() {
                 if matching.next().is_some() {
@@ -724,7 +889,7 @@ async fn comparison_commits(
     .await?;
     let ranges_ready = cached.is_some()
         && history::revision_path(&app.history_cache, &snapshot).is_ok_and(|path| path.is_dir());
-    let commits = match cached {
+    let mut commits = match cached {
         Some(commits) => commits,
         None if !allow_download => Vec::new(),
         None => {
@@ -737,6 +902,23 @@ async fn comparison_commits(
             .await?
         }
     };
+    if let Ok(path) = history::revision_path(&app.history_cache, &snapshot) {
+        for (sha, first) in [(&snapshot.head, true), (&snapshot.base, false)] {
+            if !commits.iter().any(|commit| &commit.sha == sha) {
+                if let Some(subject) = history::commit_subject(&path, sha).await {
+                    let commit = model::ComparisonCommit {
+                        sha: sha.clone(),
+                        subject,
+                    };
+                    if first {
+                        commits.insert(0, commit);
+                    } else {
+                        commits.push(commit);
+                    }
+                }
+            }
+        }
+    }
     Ok(ComparisonChoices {
         commits,
         ranges_ready,
@@ -751,7 +933,12 @@ async fn cache_comparison_history(app: State<'_, App>, id: i64) -> Result<()> {
     })
     .await?;
     let path = history::revision_path(&app.history_cache, &snapshot)?;
-    if path.is_dir() && cached.is_some() {
+    if path.is_dir()
+        && cached.is_some()
+        && history::compare(&path, snapshot.base.clone(), snapshot.base.clone())
+            .await
+            .is_ok()
+    {
         return Ok(());
     }
     let token = app.auth.github_token(&app.client).await?;
@@ -759,6 +946,7 @@ async fn cache_comparison_history(app: State<'_, App>, id: i64) -> Result<()> {
     let commits = github.comparison_commits(&snapshot).await?;
     let mut shas: Vec<_> = commits.iter().map(|commit| commit.sha.clone()).collect();
     shas.push(snapshot.head.clone());
+    shas.push(snapshot.base.clone());
     history::download(&path, &snapshot.pull, &shas, token.as_deref()).await?;
     with_store(&app.store, move |store| {
         store.save_comparison_commits(id, &commits)
@@ -870,9 +1058,24 @@ async fn offline_readiness(app: State<'_, App>, id: i64) -> Result<OfflineReadin
 }
 
 #[tauri::command]
-async fn cache_offline_context(app: State<'_, App>, id: i64, paths: HashSet<String>) -> Result<()> {
+async fn cache_offline_context(
+    app: State<'_, App>,
+    id: i64,
+    paths: HashSet<String>,
+    all: Option<bool>,
+) -> Result<()> {
     let _guard = app.review_work.lock().await;
-    let snapshot = with_store(&app.store, move |store| store.snapshot(id)).await?;
+    let snapshot = with_store(&app.store, move |store| {
+        let snapshot = store.snapshot(id)?;
+        if all.unwrap_or_default() {
+            store.remember_full_context(id)?;
+        }
+        Ok(snapshot)
+    })
+    .await?;
+    if paths.is_empty() {
+        return Ok(());
+    }
     let github = GitHub::new(&app.client, app.auth.github_token(&app.client).await?);
     let metadata = github.metadata(&snapshot.pull).await?;
     prefetch_context(&app.store, &github, id, &snapshot, &metadata.head, &paths).await
@@ -1158,7 +1361,64 @@ async fn publish(app: State<'_, App>, id: i64) -> Result<PublishResult> {
     let _guard = app.review_work.lock().await;
     let github = GitHub::new(&app.client, app.auth.github_token(&app.client).await?);
     github.require_token()?;
-    publish_whole_review(&app.store, &github, id).await
+    let workspace = app.db()?.workspace(id)?;
+    let general_only = !workspace.pending
+        && workspace.review.body.trim().is_empty()
+        && !workspace.conversation.draft.trim().is_empty()
+        && workspace
+            .drafts
+            .iter()
+            .all(|draft| draft.body.trim().is_empty())
+        && workspace
+            .replies
+            .iter()
+            .all(|reply| reply.body.trim().is_empty() && reply.marker.is_none())
+        && workspace.thread_resolutions.is_empty();
+    let result = if general_only {
+        PublishResult::Published {
+            url: workspace.review_url,
+            replies_sent: 0,
+            thread_changes_sent: 0,
+        }
+    } else {
+        publish_whole_review(&app.store, &github, id).await?
+    };
+    if let PublishResult::Published {
+        ref url,
+        replies_sent,
+        thread_changes_sent,
+    } = result
+    {
+        let workspace = app.db()?.workspace(id)?;
+        let draft = workspace.conversation.draft;
+        if !draft.trim().is_empty() {
+            match github
+                .post_general_comment(&workspace.snapshot.pull, draft.trim())
+                .await
+            {
+                Ok(comment) => {
+                    app.db()?.finish_general_comment(
+                        &workspace.snapshot.pull.key(),
+                        &draft,
+                        comment,
+                    )?;
+                }
+                Err(error) => {
+                    let message = match error {
+                        PublishError::Rejected(message) | PublishError::Uncertain(message) => {
+                            message
+                        }
+                    };
+                    return Ok(PublishResult::Partial {
+                        url: url.clone(), replies_sent, replies_remaining: 0,
+                        thread_changes_sent, thread_changes_remaining: 0,
+                        message: format!("The review was published. The general comment is still saved locally. {message}"),
+                    });
+                }
+            }
+        }
+    }
+    Ok(result)
 }
 
 async fn publish_whole_review(
@@ -1537,6 +1797,9 @@ fn main() {
             set_review_notice_dismissed,
             mention_candidates,
             sync_review_threads,
+            sync_pr_conversation,
+            save_general_comment,
+            publish_general_comment,
             save_thread_reply,
             save_thread_resolution,
             publish_thread_reply,
